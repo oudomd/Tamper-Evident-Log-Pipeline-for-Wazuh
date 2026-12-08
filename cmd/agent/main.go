@@ -135,6 +135,19 @@ func loadOrGenerateKey(path string) (ed25519.PrivateKey, error) {
 	return priv, nil
 }
 
+// chainEntryToAPI converts a chain.Entry to apitypes.LogEntry for the wire format.
+func chainEntryToAPI(e chain.Entry) apitypes.LogEntry {
+	return apitypes.LogEntry{
+		Sequence:  int64(e.Seq),
+		Timestamp: time.Unix(0, e.TimestampNs).UTC().Format(time.RFC3339),
+		Source:    e.Source,
+		Message:   string(e.Raw),
+		PrevHash:  e.PrevHash[:],
+		Hash:      e.Hash[:],
+		BatchID:   "", // filled when batched
+	}
+}
+
 // run executes the agent pipeline.
 func run(cfg *Config) error {
 	// Load or generate the signing key.
@@ -178,20 +191,20 @@ func run(cfg *Config) error {
 	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
 
 	// Pipeline state.
-	var prevHash []byte = make([]byte, chain.HashSize) // genesis (all zeros)
-	var sequence int64 = 0
-	var batchEntries []apitypes.LogEntry
+	var prevHash chain.Hash = chain.Genesis(cfg.AgentID) // genesis
+	var sequence uint64 = 0
+	var batchEntries []chain.Entry
 
 	// sendBatch chains, signs, and sends a batch of entries.
-	sendBatch := func(entries []apitypes.LogEntry) error {
+	sendBatch := func(entries []chain.Entry) error {
 		if len(entries) == 0 {
 			return nil
 		}
 
 		// Chain each entry.
-		chained := make([]apitypes.LogEntry, len(entries))
+		chained := make([]chain.Entry, len(entries))
 		for i, e := range entries {
-			ce, err := chain.NewEntry(prevHash, e)
+			ce, err := chain.Link(prevHash, e)
 			if err != nil {
 				return fmt.Errorf("chain entry %d: %w", i, err)
 			}
@@ -199,10 +212,16 @@ func run(cfg *Config) error {
 			prevHash = ce.Hash
 		}
 
+		// Convert to API types for wire format.
+		apiEntries := make([]apitypes.LogEntry, len(chained))
+		for i, e := range chained {
+			apiEntries[i] = chainEntryToAPI(e)
+		}
+
 		// Sign the batch.
 		batch := &apitypes.Batch{
 			BatchID:  fmt.Sprintf("%s-%d", cfg.AgentID, time.Now().UnixNano()),
-			Entries:  chained,
+			Entries:  apiEntries,
 			SignedAt: time.Now().UTC().Format(time.RFC3339),
 		}
 		if err := crypto.SignBatch(batch, privKey); err != nil {
@@ -221,8 +240,8 @@ func run(cfg *Config) error {
 		}
 
 		// Mark entries as sent in the spool.
-		lastSeq := chained[len(chained)-1].Sequence
-		if err := spool.MarkSent(lastSeq); err != nil {
+		lastSeq := chained[len(chained)-1].Seq
+		if err := spool.MarkSent(int64(lastSeq)); err != nil {
 			log.Printf("Warning: failed to mark spool up to sequence %d: %v", lastSeq, err)
 		}
 
@@ -244,8 +263,14 @@ func run(cfg *Config) error {
 	// Process spooled entries first (recovery).
 	for _, e := range spooledEntries {
 		sequence++
-		e.Sequence = sequence
-		batchEntries = append(batchEntries, e)
+		ce := chain.Entry{
+			AgentID:     cfg.AgentID,
+			Seq:         sequence,
+			TimestampNs: parseTimestamp(e.Timestamp),
+			Source:      e.Source,
+			Raw:         []byte(e.Message),
+		}
+		batchEntries = append(batchEntries, ce)
 		if len(batchEntries) >= cfg.MaxEntries {
 			if err := sendBatch(batchEntries); err != nil {
 				log.Printf("Error sending recovery batch: %v", err)
@@ -277,16 +302,21 @@ func run(cfg *Config) error {
 			}
 
 			sequence++
-			entry := apitypes.LogEntry{
-				Sequence:  sequence,
-				Timestamp: time.Now().UTC().Format(time.RFC3339),
-				Source:    "agent",
-				Message:   line,
-				BatchID:   "",
+			entry := chain.Entry{
+				AgentID:     cfg.AgentID,
+				Seq:         sequence,
+				TimestampNs: time.Now().UnixNano(),
+				Source:      "agent",
+				Raw:         []byte(line),
 			}
 
 			// Persist to spool before processing (crash recovery).
-			if err := spool.Append(entry); err != nil {
+			if err := spool.Append(apitypes.LogEntry{
+				Sequence:  int64(sequence),
+				Timestamp: time.Now().UTC().Format(time.RFC3339),
+				Source:    "agent",
+				Message:   line,
+			}); err != nil {
 				log.Printf("Error appending to spool: %v", err)
 				continue
 			}
@@ -313,6 +343,15 @@ func run(cfg *Config) error {
 			}
 		}
 	}
+}
+
+// parseTimestamp parses RFC3339 timestamp to Unix nanoseconds.
+func parseTimestamp(s string) int64 {
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Now().UnixNano()
+	}
+	return t.UnixNano()
 }
 
 func main() {

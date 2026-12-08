@@ -1,156 +1,133 @@
-// Package chain implements a SHA-256 hash chain for tamper-evident log entries.
-// Each entry is linked to its predecessor via a hash of the previous entry's
-// hash concatenated with the current entry's canonical content.
+// Package chain implements the SHA-256 hash chain for tamper-evident log entries.
+//
+// Each entry is linked to its predecessor via:
+//   h_i = SHA256("tamperlog/entry/v1\x00" || fixed32(h_{i-1}) || u64(seq) || i64(timestamp_ns)
+//              || string(agent_id) || string(source) || bytes(raw))
+//
+// Genesis: h_0 = SHA256("tamperlog/genesis/v1\x00" || string(agent_id))
+//
+// Binding agent_id into both genesis and every entry prevents splicing entries
+// from another agent's chain. The verifier recomputes hashes from canonical
+// fields and compares; stored hashes are never trusted.
 package chain
 
 import (
 	"crypto/sha256"
-	"fmt"
-	"sort"
+	"errors"
 
-	"github.com/sherlocked/tamper-evident-log-pipeline/pkg/apitypes"
+	"github.com/sherlocked/tamper-evident-log-pipeline/internal/canonical"
 )
 
-// HashSize is the length of a SHA-256 hash in bytes.
 const HashSize = 32
 
-// zeroHash is the genesis previous-hash (all zeros).
-var zeroHash = make([]byte, HashSize)
+// Hash represents a SHA-256 hash (32 bytes).
+type Hash [32]byte
 
-// canonicalPayload returns the deterministic JSON encoding of the fields
-// that participate in the hash: sequence, timestamp, source, message, prev_hash.
-// Signature and BatchID are intentionally excluded -- they are batch-level,
-// not entry-level, metadata.
-func canonicalPayload(e apitypes.LogEntry) ([]byte, error) {
-	fields := map[string]interface{}{
-		"sequence":  e.Sequence,
-		"timestamp": e.Timestamp,
-		"source":    e.Source,
-		"message":   e.Message,
-		"prev_hash": string(e.PrevHash),
-	}
-
-	keys := make([]string, 0, len(fields))
-	for k := range fields {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	var b []byte
-	b = append(b, '{')
-	for i, k := range keys {
-		if i > 0 {
-			b = append(b, ',')
-		}
-		b = append(b, '"')
-		b = append(b, k...)
-		b = append(b, '"', ':')
-		v := fields[k]
-		switch val := v.(type) {
-		case string:
-			b = append(b, '"')
-			b = append(b, val...)
-			b = append(b, '"')
-		case int64:
-			b = append(b, []byte(fmt.Sprintf("%d", val))...)
-		default:
-			return nil, fmt.Errorf("unsupported field type for %s: %T", k, v)
-		}
-	}
-	b = append(b, '}')
-	return b, nil
+// Entry represents one log line plus metadata, chained to the previous entry.
+type Entry struct {
+	AgentID     string
+	Seq         uint64
+	TimestampNs int64
+	Source      string
+	Raw         []byte
+	PrevHash    Hash
+	Hash        Hash
 }
 
-// HashEntry computes the hash for a single entry: SHA256(prev_hash || canonical(entry)).
-func HashEntry(prevHash []byte, e apitypes.LogEntry) ([]byte, error) {
-	if len(prevHash) != HashSize {
-		return nil, fmt.Errorf("prev_hash must be %d bytes, got %d", HashSize, len(prevHash))
-	}
+// Genesis computes the genesis hash for an agent.
+// h_0 = SHA256("tamperlog/genesis/v1\x00" || string(agent_id))
+func Genesis(agentID string) Hash {
+	var h Hash
+	e := canonical.NewEncoder()
+	e.Prefix("tamperlog/genesis/v1\x00")
+	_ = e.String(agentID)
+	hash := sha256.Sum256(e.Sum())
+	copy(h[:], hash[:])
+	return h
+}
 
-	payload, err := canonicalPayload(e)
+// ComputeHash computes the chain hash for an entry from its canonical fields.
+// The entry's PrevHash and Hash fields are IGNORED — this function recomputes
+// purely from the canonical fields so the verifier can independently verify.
+func ComputeHash(prev Hash, entry Entry) (Hash, error) {
+	e := canonical.NewEncoder()
+	e.Prefix("tamperlog/entry/v1\x00")
+	e.Fixed32(prev)
+	e.U64(entry.Seq)
+	e.I64(entry.TimestampNs)
+	_ = e.String(entry.AgentID)
+	_ = e.String(entry.Source)
+	if err := e.Bytes(entry.Raw); err != nil {
+		return Hash{}, err
+	}
+	hash := sha256.Sum256(e.Sum())
+	var out Hash
+	copy(out[:], hash[:])
+	return out, nil
+}
+
+// Link creates a new chain entry, setting PrevHash and computing Hash.
+func Link(prev Hash, entry Entry) (Entry, error) {
+	h, err := ComputeHash(prev, entry)
 	if err != nil {
-		return nil, err
+		return Entry{}, err
 	}
-
-	h := sha256.New()
-	_, _ = h.Write(prevHash)
-	_, _ = h.Write(payload)
-	return h.Sum(nil), nil
+	entry.PrevHash = prev
+	entry.Hash = h
+	return entry, nil
 }
 
-// NewEntry creates a new chain link, computing its Hash from prevHash and the
-// entry's content. PrevHash is set on the entry before hashing so the stored
-// hash is reproducible during verification.
-func NewEntry(prevHash []byte, e apitypes.LogEntry) (apitypes.LogEntry, error) {
-	if len(prevHash) != HashSize {
-		return apitypes.LogEntry{}, fmt.Errorf("prev_hash must be %d bytes, got %d", HashSize, len(prevHash))
-	}
-	e.PrevHash = prevHash
-	h, err := HashEntry(prevHash, e)
-	if err != nil {
-		return apitypes.LogEntry{}, err
-	}
-	e.Hash = h
-	return e, nil
-}
-
-// VerifyChain walks entries in order, recomputing each hash and comparing it
-// to the stored Hash.
-func VerifyChain(entries []apitypes.LogEntry) (bool, int, string) {
+// VerifyChain walks entries in sequence order, recomputing each hash and
+// comparing to the stored Hash. Returns (valid, firstBadIndex, reason).
+// Valid if all hashes match and seq is contiguous (increments by 1).
+func VerifyChain(entries []Entry) (bool, int, string) {
 	if len(entries) == 0 {
 		return false, -1, "empty chain"
 	}
 
-	for i, e := range entries {
-		if i > 0 && e.Sequence != entries[i-1].Sequence+1 {
-			return false, i, fmt.Sprintf("sequence gap at index %d: expected %d, got %d", i, entries[i-1].Sequence+1, e.Sequence)
-		}
-
-		if i > 0 {
-			if !hashEqual(e.PrevHash, entries[i-1].Hash) {
-				return false, i, fmt.Sprintf("prev_hash mismatch at index %d", i)
+	for i, entry := range entries {
+		if i == 0 {
+			// First entry: prev_hash must equal genesis
+			gen := Genesis(entry.AgentID)
+			if !constantTimeEqual(entry.PrevHash[:], gen[:]) {
+				return false, i, "CHAIN_BREAK: genesis mismatch"
 			}
-		} else if !hashEqual(e.PrevHash, zeroHash) {
-			return false, i, "genesis entry must have zero prev_hash"
+		} else {
+			// Check seq continuity
+			if entry.Seq != entries[i-1].Seq+1 {
+				return false, i, "SEQ_GAP"
+			}
+			// Check prev_hash links to previous entry's hash
+			if !constantTimeEqual(entry.PrevHash[:], entries[i-1].Hash[:]) {
+				return false, i, "CHAIN_BREAK: prev_hash mismatch"
+			}
 		}
 
-		expected, err := HashEntry(e.PrevHash, apitypes.LogEntry{
-			Sequence:  e.Sequence,
-			Timestamp: e.Timestamp,
-			Source:    e.Source,
-			Message:   e.Message,
-			PrevHash:  e.PrevHash,
-		})
+		// Recompute hash from canonical fields
+		expected, err := ComputeHash(entry.PrevHash, entry)
 		if err != nil {
-			return false, i, err.Error()
+			return false, i, "HASH_MISMATCH: " + err.Error()
 		}
-		if !hashEqual(e.Hash, expected) {
-			return false, i, fmt.Sprintf("hash mismatch at index %d", i)
+		if !constantTimeEqual(entry.Hash[:], expected[:]) {
+			return false, i, "HASH_MISMATCH"
 		}
 	}
 
 	return true, -1, ""
 }
 
-// ChainRoot returns the hash of the last entry in the chain.
-func ChainRoot(entries []apitypes.LogEntry) []byte {
-	if len(entries) == 0 {
-		return nil
-	}
-	return entries[len(entries)-1].Hash
-}
-
-// hashEqual compares two byte slices for equality.
-func hashEqual(a, b []byte) bool {
+// constantTimeEqual compares two byte slices in constant time.
+func constantTimeEqual(a, b []byte) bool {
 	if len(a) != len(b) {
 		return false
 	}
+	var diff byte
 	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
+		diff |= a[i] ^ b[i]
 	}
-	return true
+	return diff == 0
 }
 
-var _ = fmt.Sprintf
+// Compile-time checks.
+var _ = sha256.New
+var _ = errors.New
