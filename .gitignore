@@ -4,8 +4,8 @@ docs/
 opencode.json
 
 # Go binaries
-agent
-verifier
+/agent
+/verifier
 *.exe
 dist/
 
@@ -31,3 +31,10 @@ Thumbs.db
 
 # Test artifacts
 tests/fixtures/sample_logs/*.tampered
+
+*.key
+*.pem
+/keys/
+/spool/
+/state/
+AGENTS.md
