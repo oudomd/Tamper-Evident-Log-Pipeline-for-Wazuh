@@ -1,0 +1,14 @@
+<!-- Wazuh decoder for tamper-evident log alerts -->
+<!-- Place in /var/ossec/etc/decoders/tamper-evidence.xml -->
+<decoder name="tamper-evidence">
+  <type>json</type>
+  <prematch>"tamperlog"</prematch>
+  <field name="agent.id">$.agent_id</field>
+  <field name="tamper.batch_id">$.batch_id</field>
+  <field name="tamper.reason">$.reason</field>
+  <field name="tamper.first_bad">$.first_bad_index</field>
+  <field name="tamper.message">$.message</field>
+  <field name="tamper.rule_id">$.rule_id</field>
+  <field name="tamper.level">$.level</field>
+  <field name="timestamp">$.timestamp</field>
+</decoder>

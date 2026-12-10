@@ -4,6 +4,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -21,12 +22,31 @@ type AgentConfig struct {
 	BatchTimeout string `yaml:"batch_timeout" env:"BATCH_TIMEOUT"`
 }
 
+// AllowlistEntry represents a trusted agent and its public key.
+type AllowlistEntry struct {
+	AgentID  string `yaml:"agent_id"`
+	KeyID    string `yaml:"key_id"`
+	PubKeyPEM string `yaml:"public_key_pem"` // Path to PEM file or inline PEM
+	ValidFrom string `yaml:"valid_from,omitempty"` // RFC3339
+	ValidTo   string `yaml:"valid_to,omitempty"`   // RFC3339
+}
+
 // VerifierConfig holds configuration for the tamper-evident log verifier.
 type VerifierConfig struct {
-	WazuhAPIURL  string `yaml:"wazuh_api_url" env:"WAZUH_API_URL"`
-	WazuhAPIKey  string `yaml:"wazuh_api_key" env:"WAZUH_API_KEY"`
-	PublicKeyPath string `yaml:"public_key_path" env:"PUBLIC_KEY_PATH"`
-	Interval     string `yaml:"interval" env:"VERIFIER_INTERVAL"`
+	WazuhAPIURL  string           `yaml:"wazuh_api_url" env:"WAZUH_API_URL"`
+	WazuhAPIKey  string           `yaml:"wazuh_api_key" env:"WAZUH_API_KEY"`
+	Allowlist    []AllowlistEntry `yaml:"allowlist"`
+	Interval     string           `yaml:"interval" env:"VERIFIER_INTERVAL"`
+	Lookback     string           `yaml:"lookback" env:"VERIFIER_LOOKBACK"` // e.g., "1h", "24h"
+	AlertFile    string           `yaml:"alert_file" env:"ALERT_FILE"`       // Path to Wazuh logcollector file
+}
+
+// ParseDuration parses a duration string (e.g., "30s", "1h", "24h").
+func ParseDuration(s string) (time.Duration, error) {
+	if s == "" {
+		return 0, fmt.Errorf("empty duration")
+	}
+	return time.ParseDuration(s)
 }
 
 // LoadYAML loads a YAML config file into the provided struct.
