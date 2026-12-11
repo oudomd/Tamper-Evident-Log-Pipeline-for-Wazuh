@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -302,17 +303,10 @@ func verifyOnce(ctx context.Context, osClient *opensearch.Client, wazuhClient *w
 
 	// Process each batch
 	for _, batchData := range batches {
-		// Parse the batch (agent's wire format)
-		var apiBatch apitypes.Batch
-		if err := json.Unmarshal(batchData, &apiBatch); err != nil {
-			logger.Error("failed to unmarshal batch", "err", err)
-			continue
-		}
-
-		// Convert to internal format for verification
-		sb, err := convertAPIBatchToSignedBatch(&apiBatch)
+		// Parse the batch (agent's wire format from batch.ToWire)
+		sb, err := parseWireBatch(batchData)
 		if err != nil {
-			logger.Error("failed to convert batch", "err", err, "batch_id", apiBatch.BatchID)
+			logger.Error("failed to parse batch", "err", err)
 			continue
 		}
 
@@ -358,80 +352,110 @@ func verifyOnce(ctx context.Context, osClient *opensearch.Client, wazuhClient *w
 	return nil
 }
 
-// convertAPIBatchToSignedBatch converts the agent's wire format batch to internal SignedBatch.
-func convertAPIBatchToSignedBatch(apiBatch *apitypes.Batch) (*batch.SignedBatch, error) {
-	// This is a simplified conversion - the agent's wire format is missing some fields
-	// needed by the verifier (KeyID, PrevBatchHash, etc.)
-	// In production, the agent should send the full internal batch format
-
-	if apiBatch == nil {
-		return nil, fmt.Errorf("nil batch")
+// parseWireBatch parses the agent's wire format (from batch.ToWire) into internal SignedBatch.
+func parseWireBatch(data []byte) (*batch.SignedBatch, error) {
+	var wire struct {
+		Header struct {
+			Version         int    `json:"version"`
+			Kind            uint8  `json:"kind"`
+			AgentID         string `json:"agent_id"`
+			KeyID           string `json:"key_id"`
+			BatchID         uint64 `json:"batch_id"`
+			FirstSeq        uint64 `json:"first_seq"`
+			LastSeq         uint64 `json:"last_seq"`
+			Count           uint64 `json:"count"`
+			FirstPrevHash   string `json:"first_prev_hash"`
+			LastHash        string `json:"last_hash"`
+			PrevBatchHash   string `json:"prev_batch_hash"`
+			CreatedNs       int64  `json:"created_ns"`
+		} `json:"header"`
+		Signature string `json:"signature"`
+		Entries   []struct {
+			Seq          uint64 `json:"seq"`
+			TimestampNs  int64  `json:"timestamp_ns"`
+			Source       string `json:"source"`
+			RawB64       string `json:"raw_b64"`
+			PrevHash     string `json:"prev_hash"`
+			Hash         string `json:"hash"`
+		} `json:"entries"`
 	}
-	if len(apiBatch.Entries) == 0 {
-		return nil, fmt.Errorf("batch has no entries")
+
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return nil, fmt.Errorf("unmarshal wire batch: %w", err)
+	}
+
+	// Parse header fields
+	var firstPrevHash, lastHash, prevBatchHash chain.Hash
+	if err := decodeHex(wire.Header.FirstPrevHash, firstPrevHash[:]); err != nil {
+		return nil, fmt.Errorf("decode first_prev_hash: %w", err)
+	}
+	if err := decodeHex(wire.Header.LastHash, lastHash[:]); err != nil {
+		return nil, fmt.Errorf("decode last_hash: %w", err)
+	}
+	if err := decodeHex(wire.Header.PrevBatchHash, prevBatchHash[:]); err != nil {
+		return nil, fmt.Errorf("decode prev_batch_hash: %w", err)
+	}
+
+	// Parse signature
+	sig, err := hex.DecodeString(wire.Signature)
+	if err != nil {
+		return nil, fmt.Errorf("decode signature: %w", err)
 	}
 
 	// Parse entries
-	entries := make([]chain.Entry, len(apiBatch.Entries))
-	for i, e := range apiBatch.Entries {
-		ts, err := time.Parse(time.RFC3339, e.Timestamp)
+	entries := make([]chain.Entry, len(wire.Entries))
+	for i, e := range wire.Entries {
+		raw, err := hex.DecodeString(e.RawB64)
 		if err != nil {
-			return nil, fmt.Errorf("parse timestamp for entry %d: %w", i, err)
+			return nil, fmt.Errorf("decode raw for entry %d: %w", i, err)
+		}
+		var prevHash, hash chain.Hash
+		if err := decodeHex(e.PrevHash, prevHash[:]); err != nil {
+			return nil, fmt.Errorf("decode prev_hash for entry %d: %w", i, err)
+		}
+		if err := decodeHex(e.Hash, hash[:]); err != nil {
+			return nil, fmt.Errorf("decode hash for entry %d: %w", i, err)
 		}
 
-		var prevHash chain.Hash
-		copy(prevHash[:], e.PrevHash)
-
-		var hash chain.Hash
-		copy(hash[:], e.Hash)
-
 		entries[i] = chain.Entry{
-			AgentID:     "unknown", // Will be set from batch context
-			Seq:         uint64(e.Sequence),
-			TimestampNs: ts.UnixNano(),
+			AgentID:     wire.Header.AgentID,
+			Seq:         e.Seq,
+			TimestampNs: e.TimestampNs,
 			Source:      e.Source,
-			Raw:         []byte(e.Message),
+			Raw:         raw,
 			PrevHash:    prevHash,
 			Hash:        hash,
 		}
 	}
 
-	// Extract agent ID from first entry's source or use a default
-	agentID := "unknown"
-	if len(entries) > 0 {
-		// The agent ID is not in the wire format - this is a limitation
-		// We'd need to extract it from the batch ID or have it in the index
-		agentID = entries[0].AgentID
-	}
-
-	first := entries[0]
-	last := entries[len(entries)-1]
-
-	// Parse batch ID
-	batchID := parseBatchID(apiBatch.BatchID)
-
 	h := batch.Header{
-		Kind:          batch.KindData,
-		AgentID:       agentID,
-		KeyID:         "k1", // Default key ID
-		BatchID:       batchID,
-		FirstSeq:      first.Seq,
-		LastSeq:       last.Seq,
-		Count:         uint64(len(entries)),
-		FirstPrevHash: first.PrevHash,
-		LastHash:      last.Hash,
-		PrevBatchHash: batch.BatchGenesis(agentID),
-		CreatedNs:     time.Now().UnixNano(),
+		Kind:          batch.Kind(wire.Header.Kind),
+		AgentID:       wire.Header.AgentID,
+		KeyID:         wire.Header.KeyID,
+		BatchID:       wire.Header.BatchID,
+		FirstSeq:      wire.Header.FirstSeq,
+		LastSeq:       wire.Header.LastSeq,
+		Count:         wire.Header.Count,
+		FirstPrevHash: firstPrevHash,
+		LastHash:      lastHash,
+		PrevBatchHash: prevBatchHash,
+		CreatedNs:     wire.Header.CreatedNs,
 	}
-
-	sig := make([]byte, len(apiBatch.Signature))
-	copy(sig, apiBatch.Signature)
 
 	return &batch.SignedBatch{
 		Header:    h,
 		Signature: sig,
 		Entries:   entries,
 	}, nil
+}
+
+// decodeHex decodes a hex string into a byte slice.
+func decodeHex(s string, dst []byte) error {
+	if len(s) != len(dst)*2 {
+		return fmt.Errorf("hex length mismatch: expected %d, got %d", len(dst)*2, len(s))
+	}
+	_, err := hex.Decode(dst, []byte(s))
+	return err
 }
 
 func parseBatchID(s string) uint64 {

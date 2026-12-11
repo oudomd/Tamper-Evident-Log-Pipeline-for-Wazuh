@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sherlocked/tamper-evident-log-pipeline/internal/batch"
 	"github.com/sherlocked/tamper-evident-log-pipeline/internal/chain"
 	"github.com/sherlocked/tamper-evident-log-pipeline/internal/crypto"
 	"github.com/sherlocked/tamper-evident-log-pipeline/internal/wazuh"
@@ -35,6 +36,8 @@ type Config struct {
 	MaxAge       time.Duration
 	GenerateKey  bool
 }
+
+const KeyID = "k1"
 
 // parseConfig loads configuration from command-line flags and environment.
 func parseConfig() (*Config, error) {
@@ -194,6 +197,8 @@ func run(cfg *Config) error {
 	var prevHash chain.Hash = chain.Genesis(cfg.AgentID) // genesis
 	var sequence uint64 = 0
 	var batchEntries []chain.Entry
+	var batchID uint64 = 1
+	var prevBatchHash chain.Hash = batch.BatchGenesis(cfg.AgentID)
 
 	// sendBatch chains, signs, and sends a batch of entries.
 	sendBatch := func(entries []chain.Entry) error {
@@ -212,24 +217,25 @@ func run(cfg *Config) error {
 			prevHash = ce.Hash
 		}
 
-		// Convert to API types for wire format.
-		apiEntries := make([]apitypes.LogEntry, len(chained))
-		for i, e := range chained {
-			apiEntries[i] = chainEntryToAPI(e)
+		// Create internal batch with all header fields.
+		sb, err := batch.NewDataBatch(cfg.AgentID, KeyID, batchID, chained, prevBatchHash)
+		if err != nil {
+			return fmt.Errorf("create batch: %w", err)
 		}
 
-		// Sign the batch.
-		batch := &apitypes.Batch{
-			BatchID:  fmt.Sprintf("%s-%d", cfg.AgentID, time.Now().UnixNano()),
-			Entries:  apiEntries,
-			SignedAt: time.Now().UTC().Format(time.RFC3339),
-		}
-		if err := crypto.SignBatch(batch, privKey); err != nil {
+		// Sign the batch header.
+		sig, err := sb.Header.Sign(privKey)
+		if err != nil {
 			return fmt.Errorf("sign batch: %w", err)
 		}
+		sb.Signature = sig
 
-		// Marshal to JSON.
-		payload, err := json.Marshal(batch)
+		// Convert to wire format (JSON).
+		wire, err := sb.ToWire()
+		if err != nil {
+			return fmt.Errorf("to wire: %w", err)
+		}
+		payload, err := json.Marshal(wire)
 		if err != nil {
 			return fmt.Errorf("marshal batch: %w", err)
 		}
@@ -239,13 +245,52 @@ func run(cfg *Config) error {
 			return fmt.Errorf("send batch: %w", err)
 		}
 
+		// Update batch chain state.
+		batchHash, _ := sb.Header.Hash()
+		prevBatchHash = batchHash
+		batchID++
+
 		// Mark entries as sent in the spool.
 		lastSeq := chained[len(chained)-1].Seq
 		if err := spool.MarkSent(int64(lastSeq)); err != nil {
 			log.Printf("Warning: failed to mark spool up to sequence %d: %v", lastSeq, err)
 		}
 
-		log.Printf("Sent batch %s with %d entries (up to sequence %d)", batch.BatchID, len(chained), lastSeq)
+		log.Printf("Sent batch %d with %d entries (up to sequence %d)", batchID-1, len(chained), lastSeq)
+		return nil
+	}
+
+	// sendHeartbeat sends a heartbeat batch for truncation detection.
+	sendHeartbeat := func() error {
+		sb, err := batch.NewHeartbeatBatch(cfg.AgentID, KeyID, batchID, prevHash, sequence+1, prevBatchHash)
+		if err != nil {
+			return fmt.Errorf("create heartbeat: %w", err)
+		}
+
+		sig, err := sb.Header.Sign(privKey)
+		if err != nil {
+			return fmt.Errorf("sign heartbeat: %w", err)
+		}
+		sb.Signature = sig
+
+		wire, err := sb.ToWire()
+		if err != nil {
+			return fmt.Errorf("to wire: %w", err)
+		}
+		payload, err := json.Marshal(wire)
+		if err != nil {
+			return fmt.Errorf("marshal heartbeat: %w", err)
+		}
+
+		if _, err := wazuhClient.IngestBatchWithRetry(cfg.AgentID, payload); err != nil {
+			return fmt.Errorf("send heartbeat: %w", err)
+		}
+
+		batchHash, _ := sb.Header.Hash()
+		prevBatchHash = batchHash
+		batchID++
+
+		log.Printf("Sent heartbeat batch %d", batchID-1)
 		return nil
 	}
 
@@ -279,6 +324,10 @@ func run(cfg *Config) error {
 			batchEntries = nil
 		}
 	}
+
+	// Heartbeat ticker for truncation detection (every 10s).
+	heartbeatTicker := time.NewTicker(10 * time.Second)
+	defer heartbeatTicker.Stop()
 
 	// Main pipeline loop: read lines, chain, batch, send.
 	for {
@@ -340,6 +389,12 @@ func run(cfg *Config) error {
 				} else {
 					batchEntries = nil
 				}
+			}
+
+		case <-heartbeatTicker.C:
+			// Send heartbeat for truncation detection.
+			if err := sendHeartbeat(); err != nil {
+				log.Printf("Error sending heartbeat: %v", err)
 			}
 		}
 	}
