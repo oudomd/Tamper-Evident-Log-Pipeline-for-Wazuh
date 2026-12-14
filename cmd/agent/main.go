@@ -1,13 +1,11 @@
-// Command agent runs the tamper-evident log agent on a monitored endpoint.
-// It tails configured log files, builds a SHA-256 hash chain, signs batches
-// with Ed25519, and POSTs them to the Wazuh API.
-//
-// Pipeline: tail → chain → batch → sign → send (with local spool for crash recovery)
+// Command agent tails log files, chains and signs entries, and delivers exact
+// signed batches to the receiver with durable crash recovery.
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
-	"encoding/json"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"log"
@@ -17,80 +15,79 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sherlocked/tamper-evident-log-pipeline/internal/agentstate"
 	"github.com/sherlocked/tamper-evident-log-pipeline/internal/batch"
 	"github.com/sherlocked/tamper-evident-log-pipeline/internal/chain"
 	"github.com/sherlocked/tamper-evident-log-pipeline/internal/crypto"
-	"github.com/sherlocked/tamper-evident-log-pipeline/internal/wazuh"
-	"github.com/sherlocked/tamper-evident-log-pipeline/pkg/apitypes"
+	"github.com/sherlocked/tamper-evident-log-pipeline/internal/ingest"
+	"github.com/sherlocked/tamper-evident-log-pipeline/internal/spool"
+	"github.com/sherlocked/tamper-evident-log-pipeline/internal/tailer"
 )
-
-// Config holds all agent configuration loaded from flags and environment.
-type Config struct {
-	WazuhAPIURL  string
-	WazuhAPIKey  string
-	AgentID      string
-	KeyPath      string
-	LogPaths     []string
-	SpoolDir     string
-	MaxEntries   int
-	MaxAge       time.Duration
-	GenerateKey  bool
-}
 
 const KeyID = "k1"
 
-// parseConfig loads configuration from command-line flags and environment.
+// Config holds agent configuration loaded from flags and environment.
+type Config struct {
+	ReceiverURL   string
+	ReceiverToken string
+	AgentID       string
+	KeyPath       string
+	StatePath     string
+	LogPaths      []string
+	SpoolDir      string
+	MaxEntries    int
+	MaxAge        time.Duration
+	Heartbeat     time.Duration
+	MaxLineBytes  int
+	StartAtEnd    bool
+	GenerateKey   bool
+}
+
 func parseConfig() (*Config, error) {
 	cfg := &Config{}
+	var logPaths string
+	var startAt string
 
-	var logPathsStr string
-
-	flag.StringVar(&cfg.WazuhAPIURL, "wazuh-api-url", "", "Wazuh REST API base URL")
-	flag.StringVar(&cfg.WazuhAPIKey, "wazuh-api-key", "", "Wazuh API key")
+	flag.StringVar(&cfg.ReceiverURL, "receiver-url", "", "Receiver base URL, for example http://127.0.0.1:8080")
+	flag.StringVar(&cfg.ReceiverToken, "receiver-token", "", "Optional receiver bearer token")
 	flag.StringVar(&cfg.AgentID, "agent-id", "", "Unique agent identifier")
 	flag.StringVar(&cfg.KeyPath, "key-path", "", "Path to Ed25519 private key PEM")
-	flag.StringVar(&cfg.SpoolDir, "spool-dir", "/var/lib/tamper-agent/spool", "Local spool directory")
-	flag.IntVar(&cfg.MaxEntries, "max-entries", 100, "Max entries per batch")
-	flag.DurationVar(&cfg.MaxAge, "max-age", 30*time.Second, "Max age before batch flush")
-	flag.BoolVar(&cfg.GenerateKey, "generate-key", false, "Generate a new key pair and exit")
-	flag.StringVar(&logPathsStr, "log-paths", "", "Comma-separated log file paths")
+	flag.StringVar(&cfg.StatePath, "state-path", "/var/lib/tamper-agent/state.json", "Atomic agent state file")
+	flag.StringVar(&cfg.SpoolDir, "spool-dir", "/var/lib/tamper-agent/spool", "Durable spool directory")
+	flag.IntVar(&cfg.MaxEntries, "max-entries", 100, "Maximum entries per data batch")
+	flag.DurationVar(&cfg.MaxAge, "max-age", 30*time.Second, "Maximum age of the oldest unbatched entry")
+	flag.DurationVar(&cfg.Heartbeat, "heartbeat", 10*time.Second, "Signed heartbeat interval (0 disables)")
+	flag.IntVar(&cfg.MaxLineBytes, "max-line-bytes", 1024*1024, "Maximum raw log line size before a chained marker")
+	flag.BoolVar(&cfg.GenerateKey, "generate-key", false, "Generate a key pair and exit")
+	flag.StringVar(&logPaths, "log-paths", "", "Comma-separated log file paths")
+	flag.StringVar(&startAt, "start-at", "beginning", "Initial file position: beginning or end")
 	flag.Parse()
 
-	// Environment overrides
-	if v := os.Getenv("WAZUH_API_URL"); v != "" {
-		cfg.WazuhAPIURL = v
-	}
-	if v := os.Getenv("WAZUH_API_KEY"); v != "" {
-		cfg.WazuhAPIKey = v
-	}
-	if v := os.Getenv("AGENT_ID"); v != "" {
-		cfg.AgentID = v
-	}
-	if v := os.Getenv("KEY_PATH"); v != "" {
-		cfg.KeyPath = v
-	}
-	if v := os.Getenv("SPOOL_DIR"); v != "" {
-		cfg.SpoolDir = v
-	}
-	if v := os.Getenv("LOG_PATHS"); v != "" {
-		logPathsStr = v
+	overrideString(&cfg.ReceiverURL, "RECEIVER_URL")
+	overrideString(&cfg.ReceiverToken, "RECEIVER_TOKEN")
+	overrideString(&cfg.AgentID, "AGENT_ID")
+	overrideString(&cfg.KeyPath, "KEY_PATH")
+	overrideString(&cfg.StatePath, "STATE_PATH")
+	overrideString(&cfg.SpoolDir, "SPOOL_DIR")
+	overrideString(&logPaths, "LOG_PATHS")
+	if value := os.Getenv("START_AT"); value != "" {
+		startAt = value
 	}
 
-	// Parse comma-separated log paths
-	if logPathsStr != "" {
-		for _, p := range strings.Split(logPathsStr, ",") {
-			if p = strings.TrimSpace(p); p != "" {
-				cfg.LogPaths = append(cfg.LogPaths, p)
-			}
+	if cfg.GenerateKey {
+		if cfg.KeyPath == "" {
+			return nil, fmt.Errorf("key-path is required (--key-path or KEY_PATH)")
+		}
+		return cfg, nil
+	}
+
+	for _, path := range strings.Split(logPaths, ",") {
+		if path = strings.TrimSpace(path); path != "" {
+			cfg.LogPaths = append(cfg.LogPaths, path)
 		}
 	}
-
-	// Validate required fields
-	if cfg.WazuhAPIURL == "" {
-		return nil, fmt.Errorf("wazuh-api-url is required (--wazuh-api-url or WAZUH_API_URL)")
-	}
-	if cfg.WazuhAPIKey == "" {
-		return nil, fmt.Errorf("wazuh-api-key is required (--wazuh-api-key or WAZUH_API_KEY)")
+	if cfg.ReceiverURL == "" {
+		return nil, fmt.Errorf("receiver-url is required (--receiver-url or RECEIVER_URL)")
 	}
 	if cfg.AgentID == "" {
 		return nil, fmt.Errorf("agent-id is required (--agent-id or AGENT_ID)")
@@ -98,315 +95,462 @@ func parseConfig() (*Config, error) {
 	if cfg.KeyPath == "" {
 		return nil, fmt.Errorf("key-path is required (--key-path or KEY_PATH)")
 	}
-	if len(cfg.LogPaths) == 0 {
-		return nil, fmt.Errorf("at least one log-path is required (--log-paths or LOG_PATHS)")
+	if cfg.StatePath == "" || cfg.SpoolDir == "" {
+		return nil, fmt.Errorf("state-path and spool-dir must not be empty")
 	}
-
+	if len(cfg.LogPaths) == 0 {
+		return nil, fmt.Errorf("at least one log path is required (--log-paths or LOG_PATHS)")
+	}
+	if cfg.MaxEntries <= 0 {
+		return nil, fmt.Errorf("max-entries must be greater than zero")
+	}
+	if cfg.MaxAge < 0 || cfg.Heartbeat < 0 {
+		return nil, fmt.Errorf("max-age and heartbeat must not be negative")
+	}
+	if cfg.MaxLineBytes <= 0 {
+		return nil, fmt.Errorf("max-line-bytes must be greater than zero")
+	}
+	switch startAt {
+	case "beginning":
+		cfg.StartAtEnd = false
+	case "end":
+		cfg.StartAtEnd = true
+	default:
+		return nil, fmt.Errorf("start-at must be beginning or end")
+	}
 	return cfg, nil
 }
 
-// loadOrGenerateKey loads an Ed25519 private key from disk, or generates one
-// if the file doesn't exist.
+func overrideString(target *string, environment string) {
+	if value := os.Getenv(environment); value != "" {
+		*target = value
+	}
+}
+
 func loadOrGenerateKey(path string) (ed25519.PrivateKey, error) {
-	// Try to load existing key.
-	if _, err := os.Stat(path); err == nil {
+	info, err := os.Stat(path)
+	if err == nil {
+		if info.Mode().Perm()&0077 != 0 {
+			return nil, fmt.Errorf("private key %s must have mode 0600", path)
+		}
 		priv, err := crypto.LoadPrivateKeyPEM(path)
 		if err != nil {
 			return nil, fmt.Errorf("load existing key: %w", err)
 		}
 		return priv, nil
 	}
+	if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("stat key: %w", err)
+	}
 
-	// Generate a new key pair.
 	priv, pub, err := crypto.GenerateKey()
 	if err != nil {
 		return nil, fmt.Errorf("generate key: %w", err)
 	}
-
-	// Save private key.
 	if err := crypto.SavePrivateKeyPEM(path, priv); err != nil {
 		return nil, fmt.Errorf("save private key: %w", err)
 	}
-
-	// Save public key alongside.
-	pubPath := path + ".pub"
-	if err := crypto.SavePublicKeyPEM(pubPath, pub); err != nil {
+	if err := crypto.SavePublicKeyPEM(path+".pub", pub); err != nil {
 		return nil, fmt.Errorf("save public key: %w", err)
 	}
-
-	log.Printf("Generated new Ed25519 key pair: %s (public: %s)", path, pubPath)
+	log.Printf("Generated new Ed25519 key pair: %s (public: %s.pub)", path, path)
 	return priv, nil
 }
 
-// chainEntryToAPI converts a chain.Entry to apitypes.LogEntry for the wire format.
-func chainEntryToAPI(e chain.Entry) apitypes.LogEntry {
-	return apitypes.LogEntry{
-		Sequence:  int64(e.Seq),
-		Timestamp: time.Unix(0, e.TimestampNs).UTC().Format(time.RFC3339),
-		Source:    e.Source,
-		Message:   string(e.Raw),
-		PrevHash:  e.PrevHash[:],
-		Hash:      e.Hash[:],
-		BatchID:   "", // filled when batched
-	}
+type queuedBatch struct {
+	signed  *batch.SignedBatch
+	payload []byte
 }
 
-// run executes the agent pipeline.
+type runtime struct {
+	cfg       *Config
+	private   ed25519.PrivateKey
+	spool     *spool.Spool
+	state     *agentstate.State
+	client    *ingest.Client
+	chainHead chain.Hash
+	prevBatch chain.Hash
+	batchID   uint64
+	batchSeq  uint64
+	nextSeq   uint64
+	cursors   map[string]agentstate.FileCursor
+	pending   []spool.Entry
+	oldest    time.Time
+	queue     []queuedBatch
+}
+
+func newRuntime(cfg *Config, private ed25519.PrivateKey) (*runtime, error) {
+	journal, err := spool.Open(cfg.SpoolDir)
+	if err != nil {
+		return nil, err
+	}
+	r := &runtime{
+		cfg:     cfg,
+		private: private,
+		spool:   journal,
+		client:  ingest.NewClient(cfg.ReceiverURL, cfg.ReceiverToken),
+		cursors: make(map[string]agentstate.FileCursor),
+	}
+	fail := func(err error) (*runtime, error) {
+		journal.Close()
+		return nil, err
+	}
+
+	r.state, err = agentstate.Load(cfg.StatePath, cfg.AgentID)
+	if err != nil {
+		return fail(err)
+	}
+	r.chainHead, err = r.state.ChainHeadHash()
+	if err != nil {
+		return fail(err)
+	}
+	r.prevBatch, err = r.state.PrevBatchHashValue()
+	if err != nil {
+		return fail(err)
+	}
+	r.batchID = r.state.NextBatchID
+	r.batchSeq = r.state.CommittedSeq + 1
+	r.nextSeq = r.batchSeq
+	for path, cursor := range r.state.Files {
+		r.cursors[path] = cursor
+	}
+
+	stored, err := journal.ReadBatches()
+	if err != nil {
+		return fail(err)
+	}
+	public := private.Public().(ed25519.PublicKey)
+	for _, item := range stored {
+		sb, err := batch.ParseWire(item.Payload)
+		if err != nil {
+			return fail(fmt.Errorf("parse spooled batch %d: %w", item.BatchID, err))
+		}
+		if item.BatchID < r.state.NextBatchID {
+			if err := journal.DeleteBatch(item.BatchID); err != nil {
+				return fail(err)
+			}
+			continue
+		}
+		if item.BatchID != r.batchID {
+			return fail(fmt.Errorf("spooled batch gap: expected %d, found %d", r.batchID, item.BatchID))
+		}
+		if sb.Header.AgentID != cfg.AgentID || sb.Header.PrevBatchHash != r.prevBatch {
+			return fail(fmt.Errorf("spooled batch %d does not continue agent state", item.BatchID))
+		}
+		if sb.Header.Kind == batch.KindData {
+			if sb.Header.FirstSeq != r.batchSeq || sb.Header.FirstPrevHash != r.chainHead {
+				return fail(fmt.Errorf("spooled batch %d does not continue entry chain", item.BatchID))
+			}
+		} else if sb.Header.FirstSeq != r.batchSeq || sb.Header.FirstPrevHash != r.chainHead || sb.Header.LastHash != r.chainHead {
+			return fail(fmt.Errorf("spooled heartbeat %d does not continue entry chain", item.BatchID))
+		}
+		if err := sb.Verify(public); err != nil {
+			return fail(fmt.Errorf("spooled batch %d verification: %w", item.BatchID, err))
+		}
+		batchHash, err := sb.Header.Hash()
+		if err != nil {
+			return fail(err)
+		}
+		r.queue = append(r.queue, queuedBatch{signed: sb, payload: item.Payload})
+		r.prevBatch = batchHash
+		r.batchID++
+		r.chainHead = sb.Header.LastHash
+		if sb.Header.Kind == batch.KindData {
+			r.batchSeq = sb.Header.LastSeq + 1
+			r.nextSeq = r.batchSeq
+		}
+	}
+
+	entries, err := journal.ReadAll()
+	if err != nil {
+		return fail(err)
+	}
+	expected := r.state.CommittedSeq + 1
+	for _, entry := range entries {
+		if entry.Sequence < expected {
+			continue
+		}
+		if entry.Sequence != expected {
+			return fail(fmt.Errorf("spool sequence gap: expected %d, found %d", expected, entry.Sequence))
+		}
+		expected++
+		r.cursors[entry.Source] = agentstate.FileCursor{Inode: entry.Inode, Offset: entry.Offset}
+		if entry.Sequence >= r.batchSeq {
+			r.pending = append(r.pending, entry)
+		}
+		r.nextSeq = entry.Sequence + 1
+	}
+	if r.nextSeq < r.batchSeq {
+		r.nextSeq = r.batchSeq
+	}
+	if uint64(len(r.pending)) != r.nextSeq-r.batchSeq {
+		return fail(fmt.Errorf("spool does not contain the complete unbatched sequence"))
+	}
+	if len(r.pending) > 0 {
+		r.oldest = time.Unix(0, r.pending[0].TimestampNs)
+	}
+	return r, nil
+}
+
+func (r *runtime) addLine(line tailer.Line) error {
+	entry := spool.Entry{
+		Sequence:    r.nextSeq,
+		TimestampNs: time.Now().UnixNano(),
+		Source:      line.Path,
+		Inode:       line.Inode,
+		Offset:      line.Offset,
+		Message:     append([]byte(nil), line.Data...),
+	}
+	if err := r.spool.Append(entry); err != nil {
+		return err
+	}
+	if len(r.pending) == 0 {
+		r.oldest = time.Unix(0, entry.TimestampNs)
+	}
+	r.pending = append(r.pending, entry)
+	r.cursors[line.Path] = agentstate.FileCursor{Inode: line.Inode, Offset: line.Offset}
+	r.nextSeq++
+	return nil
+}
+
+func (r *runtime) flushData(ctx context.Context) error {
+	if len(r.pending) > 0 {
+		if err := r.queueData(); err != nil {
+			return err
+		}
+	}
+	return r.drain(ctx)
+}
+
+// queueData signs and durably queues the current entries without attempting
+// network delivery. Keeping this separate makes crash recovery deterministic.
+func (r *runtime) queueData() error {
+	if len(r.pending) == 0 {
+		return nil
+	}
+	chained := make([]chain.Entry, len(r.pending))
+	head := r.chainHead
+	for i, entry := range r.pending {
+		if entry.Sequence != r.batchSeq+uint64(i) {
+			return fmt.Errorf("pending sequence gap at entry %d", i)
+		}
+		linked, err := chain.Link(head, chain.Entry{
+			AgentID:     r.cfg.AgentID,
+			Seq:         entry.Sequence,
+			TimestampNs: entry.TimestampNs,
+			Source:      entry.Source,
+			Raw:         entry.Message,
+		})
+		if err != nil {
+			return err
+		}
+		chained[i] = linked
+		head = linked.Hash
+	}
+	sb, err := batch.NewDataBatch(r.cfg.AgentID, KeyID, r.batchID, chained, r.prevBatch)
+	if err != nil {
+		return err
+	}
+	if err := r.enqueue(sb, head, sb.Header.LastSeq+1); err != nil {
+		return err
+	}
+	r.pending = nil
+	r.oldest = time.Time{}
+	return nil
+}
+
+func (r *runtime) heartbeat(ctx context.Context) error {
+	if len(r.pending) > 0 {
+		if err := r.flushData(ctx); err != nil {
+			return err
+		}
+	}
+	if len(r.queue) > 0 {
+		return r.drain(ctx)
+	}
+	sb, err := batch.NewHeartbeatBatch(r.cfg.AgentID, KeyID, r.batchID, r.chainHead, r.batchSeq, r.prevBatch)
+	if err != nil {
+		return err
+	}
+	if err := r.enqueue(sb, r.chainHead, r.batchSeq); err != nil {
+		return err
+	}
+	return r.drain(ctx)
+}
+
+func (r *runtime) enqueue(sb *batch.SignedBatch, head chain.Hash, nextBatchSeq uint64) error {
+	signature, err := sb.Header.Sign(r.private)
+	if err != nil {
+		return err
+	}
+	sb.Signature = signature
+	payload, err := sb.MarshalWire()
+	if err != nil {
+		return err
+	}
+	if err := r.spool.SaveBatch(sb.Header.BatchID, payload); err != nil {
+		return err
+	}
+	batchHash, err := sb.Header.Hash()
+	if err != nil {
+		return err
+	}
+	r.queue = append(r.queue, queuedBatch{signed: sb, payload: payload})
+	r.chainHead = head
+	r.batchSeq = nextBatchSeq
+	r.prevBatch = batchHash
+	r.batchID++
+	return nil
+}
+
+func (r *runtime) drain(parent context.Context) error {
+	for len(r.queue) > 0 {
+		item := r.queue[0]
+		header := item.signed.Header
+		batchHash, err := header.Hash()
+		if err != nil {
+			return err
+		}
+		expectedHash := hex.EncodeToString(batchHash[:])
+
+		if r.state.NextBatchID == header.BatchID {
+			ctx, cancel := context.WithTimeout(parent, 90*time.Second)
+			ack, err := r.client.Send(ctx, item.payload)
+			cancel()
+			if err != nil {
+				return err
+			}
+			if ack.BatchID != header.BatchID || ack.BatchHash != expectedHash {
+				return fmt.Errorf("acknowledgement mismatch: got batch %d hash %s", ack.BatchID, ack.BatchHash)
+			}
+
+			next := *r.state
+			next.Files = cloneCursors(r.cursors)
+			next.ChainHead = hex.EncodeToString(header.LastHash[:])
+			next.PrevBatchHash = expectedHash
+			next.NextBatchID = header.BatchID + 1
+			if header.Kind == batch.KindData {
+				next.CommittedSeq = header.LastSeq
+			}
+			if err := agentstate.Save(r.cfg.StatePath, &next); err != nil {
+				return err
+			}
+			r.state = &next
+		} else if r.state.NextBatchID < header.BatchID {
+			return fmt.Errorf("committed batch gap: state expects %d, queue has %d", r.state.NextBatchID, header.BatchID)
+		}
+
+		if header.Kind == batch.KindData {
+			if err := r.spool.Compact(header.LastSeq); err != nil {
+				return err
+			}
+		}
+		if err := r.spool.DeleteBatch(header.BatchID); err != nil {
+			return err
+		}
+		r.queue = r.queue[1:]
+		log.Printf("Acknowledged batch %d agent=%s entries=%d", header.BatchID, header.AgentID, header.Count)
+	}
+	return nil
+}
+
+func cloneCursors(source map[string]agentstate.FileCursor) map[string]agentstate.FileCursor {
+	clone := make(map[string]agentstate.FileCursor, len(source))
+	for path, cursor := range source {
+		clone[path] = cursor
+	}
+	return clone
+}
+
 func run(cfg *Config) error {
-	// Load or generate the signing key.
-	privKey, err := loadOrGenerateKey(cfg.KeyPath)
+	private, err := loadOrGenerateKey(cfg.KeyPath)
 	if err != nil {
 		return fmt.Errorf("key setup: %w", err)
 	}
-
-	// Open the local spool for crash recovery.
-	spool, err := NewSpool(cfg.SpoolDir)
+	r, err := newRuntime(cfg, private)
 	if err != nil {
-		return fmt.Errorf("open spool: %w", err)
+		return fmt.Errorf("recover agent: %w", err)
 	}
-	defer spool.Close()
+	defer r.spool.Close()
 
-	// Recover any unsent entries from the spool.
-	spooledEntries, err := spool.ReadAll()
+	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
+	if err := r.drain(ctx); err != nil && ctx.Err() == nil {
+		log.Printf("Initial spool delivery pending: %v", err)
+	}
+
+	lineCh := make(chan tailer.Line, 1000)
+	cursors := make(map[string]tailer.Cursor, len(r.cursors))
+	for path, cursor := range r.cursors {
+		cursors[path] = tailer.Cursor{Inode: cursor.Inode, Offset: cursor.Offset}
+	}
+	fileTailer, err := tailer.New(tailer.Config{
+		Paths:        cfg.LogPaths,
+		Cursors:      cursors,
+		StartAtEnd:   cfg.StartAtEnd,
+		MaxLineBytes: cfg.MaxLineBytes,
+	}, lineCh)
 	if err != nil {
-		return fmt.Errorf("read spool: %w", err)
+		return err
 	}
-	if len(spooledEntries) > 0 {
-		log.Printf("Recovered %d unsent entries from spool", len(spooledEntries))
-	}
+	fileTailer.Start()
+	defer fileTailer.Stop()
 
-	// Create the Wazuh client with retry.
-	wazuhClient := wazuh.NewRetryClient(cfg.WazuhAPIURL, cfg.WazuhAPIKey)
-
-	// Channel for raw log lines from the tailer.
-	lineCh := make(chan string, 1000)
-
-	// Create and start the tailer.
-	tailer := NewTailer(lineCh)
-	for _, logPath := range cfg.LogPaths {
-		if err := tailer.AddFile(logPath); err != nil {
-			log.Printf("Warning: could not add %s: %v", logPath, err)
-		}
+	flushTicker := time.NewTicker(500 * time.Millisecond)
+	defer flushTicker.Stop()
+	var heartbeatC <-chan time.Time
+	var heartbeatTicker *time.Ticker
+	if cfg.Heartbeat > 0 {
+		heartbeatTicker = time.NewTicker(cfg.Heartbeat)
+		heartbeatC = heartbeatTicker.C
+		defer heartbeatTicker.Stop()
 	}
 
-	// Channel for shutdown signals.
-	shutdown := make(chan os.Signal, 1)
-	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
-
-	// Pipeline state.
-	var prevHash chain.Hash = chain.Genesis(cfg.AgentID) // genesis
-	var sequence uint64 = 0
-	var batchEntries []chain.Entry
-	var batchID uint64 = 1
-	var prevBatchHash chain.Hash = batch.BatchGenesis(cfg.AgentID)
-
-	// sendBatch chains, signs, and sends a batch of entries.
-	sendBatch := func(entries []chain.Entry) error {
-		if len(entries) == 0 {
-			return nil
-		}
-
-		// Chain each entry.
-		chained := make([]chain.Entry, len(entries))
-		for i, e := range entries {
-			ce, err := chain.Link(prevHash, e)
-			if err != nil {
-				return fmt.Errorf("chain entry %d: %w", i, err)
-			}
-			chained[i] = ce
-			prevHash = ce.Hash
-		}
-
-		// Create internal batch with all header fields.
-		sb, err := batch.NewDataBatch(cfg.AgentID, KeyID, batchID, chained, prevBatchHash)
-		if err != nil {
-			return fmt.Errorf("create batch: %w", err)
-		}
-
-		// Sign the batch header.
-		sig, err := sb.Header.Sign(privKey)
-		if err != nil {
-			return fmt.Errorf("sign batch: %w", err)
-		}
-		sb.Signature = sig
-
-		// Convert to wire format (JSON).
-		wire, err := sb.ToWire()
-		if err != nil {
-			return fmt.Errorf("to wire: %w", err)
-		}
-		payload, err := json.Marshal(wire)
-		if err != nil {
-			return fmt.Errorf("marshal batch: %w", err)
-		}
-
-		// Send to Wazuh with retry.
-		if _, err := wazuhClient.IngestBatchWithRetry(cfg.AgentID, payload); err != nil {
-			return fmt.Errorf("send batch: %w", err)
-		}
-
-		// Update batch chain state.
-		batchHash, _ := sb.Header.Hash()
-		prevBatchHash = batchHash
-		batchID++
-
-		// Mark entries as sent in the spool.
-		lastSeq := chained[len(chained)-1].Seq
-		if err := spool.MarkSent(int64(lastSeq)); err != nil {
-			log.Printf("Warning: failed to mark spool up to sequence %d: %v", lastSeq, err)
-		}
-
-		log.Printf("Sent batch %d with %d entries (up to sequence %d)", batchID-1, len(chained), lastSeq)
-		return nil
-	}
-
-	// sendHeartbeat sends a heartbeat batch for truncation detection.
-	sendHeartbeat := func() error {
-		sb, err := batch.NewHeartbeatBatch(cfg.AgentID, KeyID, batchID, prevHash, sequence+1, prevBatchHash)
-		if err != nil {
-			return fmt.Errorf("create heartbeat: %w", err)
-		}
-
-		sig, err := sb.Header.Sign(privKey)
-		if err != nil {
-			return fmt.Errorf("sign heartbeat: %w", err)
-		}
-		sb.Signature = sig
-
-		wire, err := sb.ToWire()
-		if err != nil {
-			return fmt.Errorf("to wire: %w", err)
-		}
-		payload, err := json.Marshal(wire)
-		if err != nil {
-			return fmt.Errorf("marshal heartbeat: %w", err)
-		}
-
-		if _, err := wazuhClient.IngestBatchWithRetry(cfg.AgentID, payload); err != nil {
-			return fmt.Errorf("send heartbeat: %w", err)
-		}
-
-		batchHash, _ := sb.Header.Hash()
-		prevBatchHash = batchHash
-		batchID++
-
-		log.Printf("Sent heartbeat batch %d", batchID-1)
-		return nil
-	}
-
-	// Flush any remaining entries on shutdown.
-	flush := func() error {
-		if len(batchEntries) > 0 {
-			if err := sendBatch(batchEntries); err != nil {
-				return err
-			}
-			batchEntries = nil
-		}
-		return nil
-	}
-
-	// Process spooled entries first (recovery).
-	for _, e := range spooledEntries {
-		sequence++
-		ce := chain.Entry{
-			AgentID:     cfg.AgentID,
-			Seq:         sequence,
-			TimestampNs: parseTimestamp(e.Timestamp),
-			Source:      e.Source,
-			Raw:         []byte(e.Message),
-		}
-		batchEntries = append(batchEntries, ce)
-		if len(batchEntries) >= cfg.MaxEntries {
-			if err := sendBatch(batchEntries); err != nil {
-				log.Printf("Error sending recovery batch: %v", err)
-				break
-			}
-			batchEntries = nil
-		}
-	}
-
-	// Heartbeat ticker for truncation detection (every 10s).
-	heartbeatTicker := time.NewTicker(10 * time.Second)
-	defer heartbeatTicker.Stop()
-
-	// Main pipeline loop: read lines, chain, batch, send.
 	for {
 		select {
-		case <-shutdown:
-			log.Println("Shutdown signal received, flushing remaining entries...")
-			if err := flush(); err != nil {
-				log.Printf("Error during shutdown flush: %v", err)
+		case <-ctx.Done():
+			fileTailer.Stop()
+			for draining := true; draining; {
+				select {
+				case line := <-lineCh:
+					if err := r.addLine(line); err != nil {
+						return fmt.Errorf("spool shutdown line: %w", err)
+					}
+				default:
+					draining = false
+				}
 			}
-			tailer.Stop()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
+			defer cancel()
+			if err := r.flushData(shutdownCtx); err != nil {
+				log.Printf("Shutdown delivery remains spooled: %v", err)
+			}
 			return nil
 
-		case line, ok := <-lineCh:
-			if !ok {
-				// lineCh closed (tailer stopped).
-				if err := flush(); err != nil {
-					log.Printf("Error during final flush: %v", err)
-				}
-				tailer.Stop()
-				return nil
+		case line := <-lineCh:
+			if err := r.addLine(line); err != nil {
+				return fmt.Errorf("spool log line: %w", err)
 			}
-
-			sequence++
-			entry := chain.Entry{
-				AgentID:     cfg.AgentID,
-				Seq:         sequence,
-				TimestampNs: time.Now().UnixNano(),
-				Source:      "agent",
-				Raw:         []byte(line),
-			}
-
-			// Persist to spool before processing (crash recovery).
-			if err := spool.Append(apitypes.LogEntry{
-				Sequence:  int64(sequence),
-				Timestamp: time.Now().UTC().Format(time.RFC3339),
-				Source:    "agent",
-				Message:   line,
-			}); err != nil {
-				log.Printf("Error appending to spool: %v", err)
-				continue
-			}
-
-			batchEntries = append(batchEntries, entry)
-
-			// Flush on size threshold.
-			if len(batchEntries) >= cfg.MaxEntries {
-				if err := sendBatch(batchEntries); err != nil {
-					log.Printf("Error sending batch: %v", err)
-				} else {
-					batchEntries = nil
+			if len(r.pending) >= cfg.MaxEntries {
+				if err := r.flushData(ctx); err != nil && ctx.Err() == nil {
+					log.Printf("Batch delivery remains spooled: %v", err)
 				}
 			}
 
-		case <-time.After(cfg.MaxAge):
-			// Flush on age threshold.
-			if len(batchEntries) > 0 {
-				if err := sendBatch(batchEntries); err != nil {
-					log.Printf("Error sending age-flush batch: %v", err)
-				} else {
-					batchEntries = nil
+		case <-flushTicker.C:
+			if cfg.MaxAge > 0 && len(r.pending) > 0 && time.Since(r.oldest) >= cfg.MaxAge {
+				if err := r.flushData(ctx); err != nil && ctx.Err() == nil {
+					log.Printf("Timed batch delivery remains spooled: %v", err)
 				}
 			}
 
-		case <-heartbeatTicker.C:
-			// Send heartbeat for truncation detection.
-			if err := sendHeartbeat(); err != nil {
-				log.Printf("Error sending heartbeat: %v", err)
+		case <-heartbeatC:
+			if err := r.heartbeat(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("Heartbeat delivery remains spooled: %v", err)
 			}
 		}
 	}
-}
-
-// parseTimestamp parses RFC3339 timestamp to Unix nanoseconds.
-func parseTimestamp(s string) int64 {
-	t, err := time.Parse(time.RFC3339, s)
-	if err != nil {
-		return time.Now().UnixNano()
-	}
-	return t.UnixNano()
 }
 
 func main() {
@@ -414,7 +558,6 @@ func main() {
 	if err != nil {
 		log.Fatalf("Configuration error: %v", err)
 	}
-
 	if cfg.GenerateKey {
 		if _, err := loadOrGenerateKey(cfg.KeyPath); err != nil {
 			log.Fatalf("Key generation failed: %v", err)
@@ -422,7 +565,6 @@ func main() {
 		log.Println("Key generation complete.")
 		return
 	}
-
 	if err := run(cfg); err != nil {
 		log.Fatalf("Agent failed: %v", err)
 	}

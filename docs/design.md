@@ -1,5 +1,7 @@
 # Tamper-Evident Log Pipeline: Design Specification (v1)
 
+> **Implementation note:** The current binaries implement ingestion path A with a durable receiver archive. The verifier scans that archive and Wazuh Logcollector monitors it; direct OpenSearch querying/comparison is future work. Data-batch `created_ns` is the last entry timestamp so retries are byte-for-byte deterministic. Exact signed batch payloads are spooled before transmission and acknowledged before state advancement.
+
 ---
 
 ## 1. Goals and non-goals
@@ -201,7 +203,7 @@ An attacker with root can edit the agent state file. The effect is a fork or gap
 
 Fail closed: any parse error, missing field, or unexpected condition is a failure, never a skip.
 
-For each agent in the pinned allowlist, over a bounded window, reading from the indexer with `search_after` pagination, and then:
+For each agent in the pinned allowlist, over the complete receiver archive in the current implementation (a bounded indexer window with `search_after` pagination remains a future scaling option):
 
 ```
 1. Load entries and batch headers; group by agent_id.
@@ -226,14 +228,15 @@ Verify hashes with `subtle.ConstantTimeCompare`. Verify signatures only with `ed
 Each failure is a typed `*VerifyError{Kind, AgentID, BatchID, Seq, Detail}`. Use `errors.As` in callers and tests.
 Every failure produces one JSON alert line (see section 12) **and** a structured slog event.
 
-### 9.1 Ingestion path **[DECISION]**
+### 9.1 Implemented ingestion path
 
-The brief shows `Agent -> HTTPS POST -> Wazuh API -> OpenSearch`. Wazuh's server API is not a generic log-ingest endpoint, so choose one:
+The brief showed `Agent -> HTTPS POST -> Wazuh API -> OpenSearch`, but Wazuh's server API is not a generic log-ingest endpoint. The implementation uses **path A**:
 
-- **A (recommended):** the Receiver writes each accepted entry and header as a JSON line to a file monitored by Wazuh `logcollector`; Wazuh indexes it; the verifier later reads it back from the indexer. This tests the whole "tamper inside the SIEM database" path.
-- **B:** the Receiver writes directly to the indexer. Simpler, but bypasses Wazuh decoders and rules.
+- The Receiver writes each accepted batch as one JSON line to `batches.jsonl` and synchronizes it before acknowledgement.
+- Wazuh `logcollector` monitors that archive and the verifier's `alerts.json` file.
+- The verifier reads the receiver archive directly, groups it by agent, and sorts by batch ID.
 
-With either option the stored document must contain every field needed to re-derive canonical bytes (`raw_b64`, `timestamp_ns`, `source`, `agent_id`, `seq`, hashes, header fields, `signature`). **Inspect a real indexed document before writing the reader**; do not assume field names.
+This provides a supported, testable pipeline without inventing Wazuh API endpoints. It does **not** yet compare the OpenSearch-indexed copy independently. A future OpenSearch source must inspect real indexed documents and preserve every field needed to re-derive canonical bytes (`raw_b64`, `timestamp_ns`, `source`, `agent_id`, `seq`, hashes, header fields, and `signature`).
 
 ## 10. Detection matrix
 
@@ -281,10 +284,11 @@ The verifier appends one JSON object per line to `/var/log/tamperlog/alerts.json
 ```json
 {"tamperlog":{"event":"verification_failed","kind":"SEQ_GAP",
  "agent_id":"agent-01","batch_id":7,"seq":640,
- "detail":"expected seq 640, found 641","detected_ns":1700000100000000000}}
+ "detail":"expected seq 640, found 641","detected_ns":1700000100000000000,
+ "rule_id":"100001","level":15}}
 ```
 
-Provide `wazuh/decoder.xml` and `wazuh/rules.xml` (level 15, optional MITRE T1070 mapping) and verify with `/var/ossec/bin/wazuh-logtest`. Field names above must match the decoder; field names for *reading* the indexer must come from real documents.
+Provide `wazuh/decoders/tamper-evidence.xml` and `wazuh/rules/tamper-evidence.xml` (level 15, optional MITRE T1070 mapping) and verify with `/var/ossec/bin/wazuh-logtest`. Field names above must match the decoder; field names for any future indexer reader must come from real documents.
 
 ## 14. Observability
 
@@ -382,17 +386,13 @@ func (e *VerifyError) Error() string
 - Crash tests: kill the agent between spool-write and ack, restart, confirm no gap, no fork, no duplicate.
 - End to end: agent -> `httptest` receiver -> tamper step -> verifier, for modify, delete, reorder, and truncate.
 
-## 17. Open decisions checklist
+## 17. Decisions and remaining extensions
 
-- [ ] One chain per agent vs per file (section 8)
-- [ ] Ingestion path A vs B (section 9.1)
-- [ ] mTLS on the transport (section 7)
-- [ ] Pinned keys vs trust-on-first-use (section 12)
-- [ ] External anchor in scope? (section 11)
-- [ ] Heartbeat interval and staleness factor `K` (sections 9, 11)
-
-## 18. Changes needed in AGENTS.md after adopting this spec
-
-- Genesis is now `SHA256("tamperlog/genesis/v1\x00" || string(agent_id))` with domain prefix and length-prefixed `agent_id`.
-- Batch header gains `kind`, `key_id`, and `created_ns`; the signed bytes use the `tamperlog/batch/v1\x00` prefix.
-- Add the heartbeat batch kind and the verifier high-water-mark file to the component list.
+- [x] One chain per agent (section 8)
+- [x] Ingestion path A with receiver archive (section 9.1)
+- [ ] mTLS on the transport (optional; server TLS is implemented)
+- [x] Pinned keys rather than trust-on-first-use (section 12)
+- [ ] External anchor (section 11)
+- [x] Configurable heartbeat interval and staleness factor, defaulting to 10 seconds and `K = 3`
+- [ ] Direct OpenSearch source/comparison
+- [ ] Complete protocol fuzz/property suite and larger-scale pagination

@@ -4,11 +4,16 @@
 package batch
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"strings"
 	"time"
 
 	"github.com/sherlocked/tamper-evident-log-pipeline/internal/canonical"
@@ -19,7 +24,7 @@ import (
 type Kind uint8
 
 const (
-	KindData     Kind = 0 // normal batch with entries
+	KindData      Kind = 0 // normal batch with entries
 	KindHeartbeat Kind = 1 // heartbeat batch (count=0)
 )
 
@@ -40,9 +45,9 @@ type Header struct {
 
 // Signed represents a header with its Ed25519 signature.
 type Signed struct {
-	Header     Header
-	Signature  []byte // 64 bytes
-	Entries    []chain.Entry
+	Header    Header
+	Signature []byte // 64 bytes
+	Entries   []chain.Entry
 }
 
 // BatchGenesis computes the batch-chain genesis hash for an agent.
@@ -171,7 +176,9 @@ func NewDataBatch(agentID, keyID string, batchID uint64, entries []chain.Entry, 
 		FirstPrevHash: first.PrevHash,
 		LastHash:      last.Hash,
 		PrevBatchHash: prevBatchHash,
-		CreatedNs:     time.Now().UnixNano(),
+		// The last entry timestamp makes retries byte-for-byte deterministic,
+		// so a batch can be safely replayed after a crash.
+		CreatedNs: last.TimestampNs,
 	}
 
 	if err := h.Validate(); err != nil {
@@ -245,10 +252,11 @@ func (sb *SignedBatch) Verify(pub ed25519.PublicKey) error {
 			return errors.New("first entry prev_hash mismatch")
 		}
 
-		// Verify chain
-		valid, idx, reason := chain.VerifyChain(sb.Entries)
+		// Verify the batch's internal chain. Cross-batch continuity is checked
+		// by the verifier against its persisted high-water mark.
+		valid, idx, reason := chain.VerifyChainFrom(sb.Entries, sb.Header.FirstPrevHash)
 		if !valid {
-			return fmt.Errorf("CHAIN_BREAK at index %d: %s", idx, reason)
+			return fmt.Errorf("chain verification failed at index %d: %s", idx, reason)
 		}
 
 		// Check last hash
@@ -277,47 +285,194 @@ func constantTimeEqual(a, b []byte) bool {
 	return diff == 0
 }
 
-// ToWire converts a SignedBatch to the wire format (JSON-ready).
-func (sb *SignedBatch) ToWire() (map[string]interface{}, error) {
-	sigB64 := hex.EncodeToString(sb.Signature)
+type wireHeader struct {
+	Version       int    `json:"version"`
+	Kind          uint8  `json:"kind"`
+	AgentID       string `json:"agent_id"`
+	KeyID         string `json:"key_id"`
+	BatchID       uint64 `json:"batch_id"`
+	FirstSeq      uint64 `json:"first_seq"`
+	LastSeq       uint64 `json:"last_seq"`
+	Count         uint64 `json:"count"`
+	FirstPrevHash string `json:"first_prev_hash"`
+	LastHash      string `json:"last_hash"`
+	PrevBatchHash string `json:"prev_batch_hash"`
+	CreatedNs     int64  `json:"created_ns"`
+}
 
-	header := map[string]interface{}{
-		"version":           1,
-		"kind":              sb.Header.Kind,
-		"agent_id":          sb.Header.AgentID,
-		"key_id":            sb.Header.KeyID,
-		"batch_id":          sb.Header.BatchID,
-		"first_seq":         sb.Header.FirstSeq,
-		"last_seq":          sb.Header.LastSeq,
-		"count":             sb.Header.Count,
-		"first_prev_hash":   hex.EncodeToString(sb.Header.FirstPrevHash[:]),
-		"last_hash":         hex.EncodeToString(sb.Header.LastHash[:]),
-		"prev_batch_hash":   hex.EncodeToString(sb.Header.PrevBatchHash[:]),
-		"created_ns":        sb.Header.CreatedNs,
-	}
+type wireEntry struct {
+	Seq         uint64 `json:"seq"`
+	TimestampNs int64  `json:"timestamp_ns"`
+	Source      string `json:"source"`
+	RawB64      string `json:"raw_b64"`
+	PrevHash    string `json:"prev_hash"`
+	Hash        string `json:"hash"`
+}
 
-	entries := make([]map[string]interface{}, len(sb.Entries))
+type wireBatch struct {
+	Header    wireHeader  `json:"header"`
+	Signature string      `json:"signature"`
+	Entries   []wireEntry `json:"entries"`
+}
+
+// MarshalWire encodes a SignedBatch as the version-1 JSON wire format.
+func (sb *SignedBatch) MarshalWire() ([]byte, error) {
+	entries := make([]wireEntry, len(sb.Entries))
 	for i, e := range sb.Entries {
-		entries[i] = map[string]interface{}{
-			"seq":          e.Seq,
-			"timestamp_ns": e.TimestampNs,
-			"source":       e.Source,
-			"raw_b64":      hex.EncodeToString(e.Raw),
-			"prev_hash":    hex.EncodeToString(e.PrevHash[:]),
-			"hash":         hex.EncodeToString(e.Hash[:]),
+		entries[i] = wireEntry{
+			Seq:         e.Seq,
+			TimestampNs: e.TimestampNs,
+			Source:      e.Source,
+			RawB64:      base64.StdEncoding.EncodeToString(e.Raw),
+			PrevHash:    hex.EncodeToString(e.PrevHash[:]),
+			Hash:        hex.EncodeToString(e.Hash[:]),
 		}
 	}
 
-	return map[string]interface{}{
-		"header":    header,
-		"signature": sigB64,
-		"entries":   entries,
-	}, nil
+	return json.Marshal(wireBatch{
+		Header: wireHeader{
+			Version:       1,
+			Kind:          uint8(sb.Header.Kind),
+			AgentID:       sb.Header.AgentID,
+			KeyID:         sb.Header.KeyID,
+			BatchID:       sb.Header.BatchID,
+			FirstSeq:      sb.Header.FirstSeq,
+			LastSeq:       sb.Header.LastSeq,
+			Count:         sb.Header.Count,
+			FirstPrevHash: hex.EncodeToString(sb.Header.FirstPrevHash[:]),
+			LastHash:      hex.EncodeToString(sb.Header.LastHash[:]),
+			PrevBatchHash: hex.EncodeToString(sb.Header.PrevBatchHash[:]),
+			CreatedNs:     sb.Header.CreatedNs,
+		},
+		Signature: base64.StdEncoding.EncodeToString(sb.Signature),
+		Entries:   entries,
+	})
 }
 
-// FromWire parses a wire-format batch into a SignedBatch.
-func FromWire(data map[string]interface{}) (*SignedBatch, error) {
-	return nil, errors.New("not implemented")
+// ParseWire strictly parses a version-1 JSON batch. Unknown fields, malformed
+// encodings, and trailing data are rejected.
+func ParseWire(data []byte) (*SignedBatch, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+
+	var w wireBatch
+	if err := dec.Decode(&w); err != nil {
+		return nil, fmt.Errorf("parse wire batch: %w", err)
+	}
+	if err := ensureEOF(dec); err != nil {
+		return nil, err
+	}
+	if w.Header.Version != 1 {
+		return nil, fmt.Errorf("unsupported batch version %d", w.Header.Version)
+	}
+	if w.Header.AgentID == "" || w.Header.KeyID == "" {
+		return nil, errors.New("agent_id and key_id are required")
+	}
+	if w.Header.BatchID == 0 {
+		return nil, errors.New("batch_id must be greater than zero")
+	}
+	if w.Header.Kind != uint8(KindData) && w.Header.Kind != uint8(KindHeartbeat) {
+		return nil, fmt.Errorf("unknown batch kind %d", w.Header.Kind)
+	}
+
+	firstPrev, err := decodeHash(w.Header.FirstPrevHash)
+	if err != nil {
+		return nil, fmt.Errorf("first_prev_hash: %w", err)
+	}
+	lastHash, err := decodeHash(w.Header.LastHash)
+	if err != nil {
+		return nil, fmt.Errorf("last_hash: %w", err)
+	}
+	prevBatch, err := decodeHash(w.Header.PrevBatchHash)
+	if err != nil {
+		return nil, fmt.Errorf("prev_batch_hash: %w", err)
+	}
+
+	sig, err := base64.StdEncoding.Strict().DecodeString(w.Signature)
+	if err != nil {
+		return nil, fmt.Errorf("signature: %w", err)
+	}
+	if len(sig) != ed25519.SignatureSize {
+		return nil, fmt.Errorf("signature must be %d bytes, got %d", ed25519.SignatureSize, len(sig))
+	}
+
+	entries := make([]chain.Entry, len(w.Entries))
+	for i, e := range w.Entries {
+		raw, err := base64.StdEncoding.Strict().DecodeString(e.RawB64)
+		if err != nil {
+			return nil, fmt.Errorf("entry %d raw_b64: %w", i, err)
+		}
+		prev, err := decodeHash(e.PrevHash)
+		if err != nil {
+			return nil, fmt.Errorf("entry %d prev_hash: %w", i, err)
+		}
+		hash, err := decodeHash(e.Hash)
+		if err != nil {
+			return nil, fmt.Errorf("entry %d hash: %w", i, err)
+		}
+		entries[i] = chain.Entry{
+			AgentID:     w.Header.AgentID,
+			Seq:         e.Seq,
+			TimestampNs: e.TimestampNs,
+			Source:      e.Source,
+			Raw:         raw,
+			PrevHash:    prev,
+			Hash:        hash,
+		}
+	}
+
+	sb := &SignedBatch{
+		Header: Header{
+			Kind:          Kind(w.Header.Kind),
+			AgentID:       w.Header.AgentID,
+			KeyID:         w.Header.KeyID,
+			BatchID:       w.Header.BatchID,
+			FirstSeq:      w.Header.FirstSeq,
+			LastSeq:       w.Header.LastSeq,
+			Count:         w.Header.Count,
+			FirstPrevHash: firstPrev,
+			LastHash:      lastHash,
+			PrevBatchHash: prevBatch,
+			CreatedNs:     w.Header.CreatedNs,
+		},
+		Signature: sig,
+		Entries:   entries,
+	}
+	if err := sb.Header.Validate(); err != nil {
+		return nil, err
+	}
+	if sb.Header.Count != uint64(len(entries)) {
+		return nil, fmt.Errorf("header count %d does not match %d entries", sb.Header.Count, len(entries))
+	}
+	if sb.Header.Kind == KindHeartbeat && len(entries) != 0 {
+		return nil, errors.New("heartbeat must not contain entries")
+	}
+	return sb, nil
+}
+
+func decodeHash(s string) (chain.Hash, error) {
+	var out chain.Hash
+	if len(s) != hex.EncodedLen(len(out)) {
+		return out, fmt.Errorf("must be %d lowercase hex characters", hex.EncodedLen(len(out)))
+	}
+	if strings.ToLower(s) != s {
+		return out, errors.New("must be lowercase hex")
+	}
+	if _, err := hex.Decode(out[:], []byte(s)); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+func ensureEOF(dec *json.Decoder) error {
+	var extra interface{}
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return errors.New("unexpected trailing JSON value")
+		}
+		return fmt.Errorf("trailing data: %w", err)
+	}
+	return nil
 }
 
 // Compile-time checks

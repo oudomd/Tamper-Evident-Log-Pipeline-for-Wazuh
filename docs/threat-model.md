@@ -1,116 +1,57 @@
-# Threat Model: Tamper-Evident Log Pipeline
+# Threat Model
 
-## Overview
-This document describes the threat model for the tamper-evident log pipeline integrated with Wazuh SIEM. The goal is to detect any deletion, modification, or reordering of logs at any stage: endpoint collection, transit, or SIEM storage.
+## Security objective
 
-## Actors
+Provide cryptographic evidence of tampering after the agent has read a complete log line. The protected properties are integrity, completeness within the observed chain, ordering, and attribution to an agent signing key.
 
-### Defender
-- **Agent**: Runs on monitored endpoint, tails log files, builds hash chain, signs batches, sends to Wazuh
-- **Verifier**: Runs on SIEM server, fetches batches from OpenSearch, verifies chain + signatures, injects alerts
-- **Wazuh Indexer (OpenSearch)**: Stores batches as immutable documents
+## Actors and trust boundaries
 
-### Attacker
-- **Capabilities**:
-  - Root access on endpoint **AFTER** some point in time
-  - Write access to SIEM index (OpenSearch)
-  - Network interception/modification between agent and Wazuh
-  - Can delete/modify/reorder logs on disk, in transit, or in OpenSearch
-- **Limitations**:
-  - **Cannot** forge Ed25519 signatures made before key compromise
-  - **Cannot** break SHA-256 preimage resistance
-  - **Cannot** predict future hash chain values
+- **Endpoint agent**: trusted before key compromise. It reads logs and owns an Ed25519 private key.
+- **Receiver**: trusted to durably archive exactly what it acknowledges and to enforce idempotency.
+- **Verifier host**: trusted to hold the public-key allowlist, persistent high-water marks, and alert output.
+- **Wazuh Manager/Logcollector**: receives archive and alert files for indexing and alerting.
+- **OpenSearch/Wazuh Indexer**: stores Wazuh's copies. The current verifier does not directly query it.
+- **Attacker**: may modify endpoint logs after collection, interrupt or alter network traffic, reuse batch IDs, or modify stored batches. The attacker is not assumed to break SHA-256 or forge Ed25519 signatures without the private key.
 
-## Assets to Protect
-1. **Log integrity**: Every log entry must be verifiable as unmodified
-2. **Log completeness**: No entries can be deleted without detection
-3. **Log ordering**: Entries must maintain their original sequence
-4. **Attribution**: Each entry must be attributable to its source agent
+## Threats and controls
 
-## Threats & Mitigations
+| Threat | Control | Result |
+|---|---|---|
+| Modify raw entry, source, timestamp, or sequence | Recompute canonical SHA-256 entry hash | `HASH_MISMATCH` |
+| Break an entry's previous-hash link | Verify every link against the preceding entry | `CHAIN_BREAK` |
+| Delete an entry inside a batch | Require exact contiguous sequence and count | `SEQ_GAP` |
+| Repeat a sequence or stored batch ID | Cross-batch sequence checks and duplicate document checks | `SEQ_DUPLICATE` |
+| Reorder entries | Sequence and previous-hash verification | `SEQ_GAP` / `CHAIN_BREAK` |
+| Insert an unsigned or wrongly signed batch | Pinned Ed25519 public key verification | `BAD_SIGNATURE` / `UNKNOWN_AGENT` |
+| Delete a batch in the middle | Consecutive batch IDs and `prev_batch_hash` | `BATCH_GAP` |
+| Change the latest batch after it verified | Revalidate that batch on each cycle | Signature/hash/chain failure |
+| Delete the latest previously verified batch | Compare archive against persistent high-water mark | `BATCH_GAP` |
+| Truncate recent activity or stop the agent | Signed heartbeat/data freshness threshold | `TRUNCATION` |
+| Replay an identical batch to the receiver | Idempotent acknowledgement without a duplicate append | Accepted replay, no duplicate storage |
+| Reuse an agent/batch ID with different content | Receiver conflict check | HTTP `409 Conflict` |
+| Splice entries from another agent | `agent_id` in genesis and every entry hash | Chain/signature failure |
+| Modify data in transit | Ed25519 verification; optional TLS and bearer token | Rejection/alert |
 
-| Threat | Description | Detection Mechanism | Limitation |
-|--------|-------------|---------------------|------------|
-| **T1: Entry Modification** | Attacker modifies log line content | Hash chain verification: `h_i = SHA256(h_{i-1} \|\| canonical(entry_i))` | Detects any bit flip in entry |
-| **T2: Middle Deletion** | Attacker deletes entries from middle of chain | Sequence gap detection (SEQ_GAP) + chain break (CHAIN_BREAK) | Requires at least one subsequent entry to be present |
-| **T3: Tail Truncation** | Attacker deletes recent entries (truncates tail) | Heartbeat batches + truncation factor (K=3) | Only detects if heartbeat expected but missing; cannot detect truncation before first heartbeat |
-| **T4: Reordering** | Attacker reorders entries | Sequence continuity check + hash chain (CHAIN_BREAK) | Detects any permutation |
-| **T5: Duplication/Replay** | Attacker duplicates or replays old entries | Sequence duplicate detection (SEQ_DUPLICATE) | Detects exact duplicates |
-| **T6: Insertion** | Attacker inserts fabricated entries | Hash chain + signature verification (HASH_MISMATCH, BAD_SIGNATURE) | Cannot forge valid chain link without prev_hash |
-| **T7: Batch Dropping** | Attacker drops entire batches | Batch chain via `prev_batch_hash` (BATCH_GAP) | Detects missing batch IDs |
-| **T8: Pre-collection Deletion** | Attacker deletes logs **before** agent reads them | **NOT DETECTABLE** | Fundamental limitation: agent can't verify what it never saw |
-| **T9: Full Endpoint Compromise** | Attacker has root **before** agent starts | **NOT DETECTABLE** for future logs | Attacker can sign fake logs with compromised key |
-| **T10: Key Theft** | Attacker steals Ed25519 private key | Key rotation + validity periods | Requires operational key management |
+## Agent crash and network behavior
 
-## Security Properties
+The agent writes the source entry before processing and writes the exact signed batch before sending it. A restart replays that same payload rather than creating a different batch under an already used ID. The receiver's matching acknowledgement is required before the acknowledged state advances. A crash after the receiver stores a batch but before local cleanup therefore resolves as an idempotent retry, not a fork.
 
-### Verified by Design
-1. **Chain Integrity**: Any modification to an entry breaks the hash chain from that point forward
-2. **Sequence Integrity**: Gaps, duplicates, or reordering detected via sequence numbers
-3. **Batch Integrity**: Dropped batches detected via `prev_batch_hash` chaining
-4. **Authenticity**: Ed25519 signatures bind batches to agent's private key
-5. **Freshness**: Timestamps in entries + heartbeat batches for truncation detection
+## What is not guaranteed
 
-### Not Guaranteed
-1. **Pre-collection integrity**: Logs deleted before agent reads them
-2. **Post-compromise integrity**: Logs created after key compromise
-3. **Availability**: Attacker can block agent from sending (DoS)
-4. **Confidentiality**: Logs are not encrypted (only integrity-protected)
+1. **Pre-collection integrity**: content deleted or altered before the agent reads it is invisible to the agent.
+2. **Post-key-compromise authenticity**: a stolen private key permits valid fabricated future batches. Rotate keys and protect endpoint credentials.
+3. **Verifier/receiver-host integrity**: an attacker who can alter the allowlist, signing inputs, verifier binary, or verifier state can suppress checks.
+4. **Availability**: an attacker can still delete files, block traffic, or stop services; detection is not prevention.
+5. **Confidentiality**: raw log content is base64-encoded, not encrypted. TLS protects transport only.
+6. **OpenSearch-only comparison**: modifying only the Wazuh-indexed copy without changing the receiver archive is outside the current detection path. A direct indexer source/comparison is future work.
+7. **Complete historical deletion**: the high-water mark directly pins the latest verified batch. Long-term external anchoring of every batch hash would provide stronger independent historical evidence.
 
-## Cryptographic Design
+## Operational requirements
 
-### Hash Chain
-- **Algorithm**: SHA-256
-- **Genesis**: `h_0 = SHA256("tamperlog/genesis/v1\x00" || agent_id)`
-- **Link**: `h_i = SHA256("tamperlog/entry/v1\x00" || fixed32(h_{i-1}) || u64(seq) || i64(timestamp_ns) || string(agent_id) || string(source) || bytes(raw))`
-- **Domain Separation**: Unique prefixes for genesis, entry, batch, batch-genesis
-
-### Batch Signing
-- **Algorithm**: Ed25519 (FIPS 186-5)
-- **Signed Data**: Canonical header encoding with domain separation `"tamperlog/batch/v1\x00"`
-- **Header Fields**: kind, agent_id, key_id, batch_id, first_seq, last_seq, count, first_prev_hash, last_hash, prev_batch_hash, created_ns
-
-### Batch Chaining
-- **Batch Genesis**: `SHA256("tamperlog/batchgenesis/v1\x00" || agent_id)`
-- **Link**: Each batch header includes `prev_batch_hash` = hash of previous batch header
-
-### Canonical Encoding
-- **Format**: Length-prefixed binary (big-endian u32/u64 lengths)
-- **Why not JSON**: Unstable field ordering, HTML escaping, float/Unicode quirks
-- **Verification**: Verifier re-derives canonical bytes from parsed fields
-
-## Operational Assumptions
-
-1. **Agent Deployment**: Agent binary and private key deployed securely before attacker gains root
-2. **Key Management**: Private key stored at mode 0600; rotated periodically
-3. **Verifier Deployment**: Verifier runs on separate trusted host with read access to OpenSearch
-4. **Wazuh Integration**: Alert file monitored by Wazuh logcollector with custom decoder/rule
-5. **Time Synchronization**: NTP-synced clocks on agent and verifier (±1s)
-
-## Verification Failure Categories
-
-The verifier distinguishes these failure types:
-
-| Kind | Description | Example Cause |
-|------|-------------|---------------|
-| `HASH_MISMATCH` | Entry hash doesn't match recomputed | Bit flip in raw, timestamp, or source |
-| `CHAIN_BREAK` | `prev_hash` link broken | Deleted/modified entry, reordering |
-| `SEQ_GAP` | Missing sequence number | Middle deletion |
-| `SEQ_DUPLICATE` | Duplicate sequence number | Replay attack |
-| `BAD_SIGNATURE` | Ed25519 verification failed | Key mismatch, forged batch |
-| `BATCH_GAP` | Missing batch in sequence | Batch dropped by attacker |
-| `TRUNCATION` | No heartbeat received within K×interval | Tail truncation |
-| `UNKNOWN_AGENT` | Agent/key not in allowlist | Rogue agent, key rotation gap |
-
-## Open Questions / Future Work
-
-1. **Key Rotation Protocol**: How to handle seamless key rotation without verification gaps
-2. **Multi-Agent Verification**: Scaling verifier to thousands of agents
-3. **Encrypted Logs**: Add confidentiality via AEAD (ChaCha20-Poly1305)
-4. **External Anchoring**: Periodic anchoring to blockchain/transparency log for non-repudiation
-5. **Wazuh Indexer Compromise**: Detection if attacker modifies OpenSearch directly (requires external audit log)
-
-## References
-- Design document: `design.md` (not yet created)
-- Implementation plan: `PLAN.md` (not yet created)
-- AGENTS.md: Development guidelines
+- Private keys must be mode `0600`; public keys are pinned by `(agent_id, key_id)`.
+- Use a unique key per agent and a new `key_id` during rotation.
+- Use TLS and a strong receiver token outside an isolated lab.
+- Synchronize agent and verifier clocks with NTP.
+- Protect the archive, verifier state, and alert file with least-privilege filesystem permissions.
+- Test custom decoder/rules with the installed Wazuh version using `wazuh-logtest`.
+- Consider periodic external anchoring of `(agent_id, batch_id, batch_hash)` for stronger truncation and rollback evidence.

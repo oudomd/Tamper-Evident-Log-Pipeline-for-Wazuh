@@ -254,6 +254,70 @@ func TestVerifyChainPrevHashMismatch(t *testing.T) {
 	}
 }
 
+func TestVerifyChainFromPreviousBatch(t *testing.T) {
+	agentID := "agent-batches"
+	prev := Genesis(agentID)
+
+	var entries []Entry
+	for i := uint64(1); i <= 4; i++ {
+		linked, err := Link(prev, Entry{
+			AgentID:     agentID,
+			Seq:         i,
+			TimestampNs: int64(1700000000000000000 + int64(i)),
+			Source:      "/var/log/test.log",
+			Raw:         []byte("message"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries = append(entries, linked)
+		prev = linked.Hash
+	}
+
+	valid, idx, reason := VerifyChainFrom(entries[2:], entries[1].Hash)
+	if !valid {
+		t.Fatalf("expected valid continuation, got invalid at %d: %s", idx, reason)
+	}
+}
+
+func TestVerifyChainFromWrongPreviousBatch(t *testing.T) {
+	agentID := "agent-batches"
+	prev := Genesis(agentID)
+
+	linked, err := Link(prev, Entry{
+		AgentID:     agentID,
+		Seq:         5,
+		TimestampNs: 1700000000000000005,
+		Source:      "/var/log/test.log",
+		Raw:         []byte("message"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	valid, idx, reason := VerifyChainFrom([]Entry{linked}, Genesis("wrong"))
+	if valid || idx != 0 || reason != "CHAIN_BREAK: first prev_hash mismatch" {
+		t.Fatalf("expected first prev_hash mismatch, got valid=%v idx=%d reason=%s", valid, idx, reason)
+	}
+}
+
+func TestVerifyChainDuplicateSequence(t *testing.T) {
+	agentID := "agent-duplicate"
+	prev := Genesis(agentID)
+
+	first, _ := Link(prev, Entry{
+		AgentID: agentID, Seq: 1, TimestampNs: 1, Source: "test", Raw: []byte("a"),
+	})
+	second, _ := Link(first.Hash, Entry{
+		AgentID: agentID, Seq: 1, TimestampNs: 2, Source: "test", Raw: []byte("b"),
+	})
+
+	valid, idx, reason := VerifyChainFrom([]Entry{first, second}, prev)
+	if valid || idx != 1 || reason != "SEQ_DUPLICATE" {
+		t.Fatalf("expected duplicate at index 1, got valid=%v idx=%d reason=%s", valid, idx, reason)
+	}
+}
+
 // TestVerifyChainEmpty tests empty chain handling.
 func TestVerifyChainEmpty(t *testing.T) {
 	valid, _, reason := VerifyChain(nil)

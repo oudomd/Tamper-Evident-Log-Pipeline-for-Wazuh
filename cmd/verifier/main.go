@@ -1,474 +1,352 @@
-// Command verifier runs the tamper-evident log verifier on the SIEM server.
-// It periodically fetches batches from OpenSearch via the Wazuh API,
-// verifies hash chains and signatures, and injects CRITICAL alerts on tamper.
+// Command verifier reads the receiver archive, verifies complete agent batch
+// histories, persists high-water marks, and appends Wazuh-compatible alerts.
 package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
+	"sort"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/sherlocked/tamper-evident-log-pipeline/internal/alert"
 	"github.com/sherlocked/tamper-evident-log-pipeline/internal/batch"
-	"github.com/sherlocked/tamper-evident-log-pipeline/internal/chain"
+	"github.com/sherlocked/tamper-evident-log-pipeline/internal/batchsource"
 	"github.com/sherlocked/tamper-evident-log-pipeline/internal/config"
 	"github.com/sherlocked/tamper-evident-log-pipeline/internal/crypto"
 	"github.com/sherlocked/tamper-evident-log-pipeline/internal/log"
-	"github.com/sherlocked/tamper-evident-log-pipeline/internal/opensearch"
+	"github.com/sherlocked/tamper-evident-log-pipeline/internal/verifierstate"
 	"github.com/sherlocked/tamper-evident-log-pipeline/internal/verify"
-	"github.com/sherlocked/tamper-evident-log-pipeline/internal/wazuh"
-	"github.com/sherlocked/tamper-evident-log-pipeline/pkg/apitypes"
 )
 
-// VerifierConfig holds all verifier configuration loaded from flags, YAML, and environment.
+// VerifierConfig holds verifier CLI, YAML, and environment settings.
 type VerifierConfig struct {
-	ConfigPath   string
-	WazuhAPIURL  string
-	WazuhAPIKey  string
-	Allowlist    []AllowlistEntry
-	Interval     time.Duration
-	Lookback     time.Duration
-	AlertFile    string
-	GenerateKey  bool
-	PublicKeyPath string
+	ArchiveFile      string
+	AlertFile        string
+	StateFile        string
+	Allowlist        []AllowlistEntry
+	Interval         time.Duration
+	Heartbeat        time.Duration
+	TruncationFactor int
 }
 
-// AllowlistEntry represents a trusted agent and its public key (for CLI/config).
+// AllowlistEntry is the file-based CLI/YAML key configuration.
 type AllowlistEntry struct {
-	AgentID    string
-	KeyID      string
-	PubKeyPEM  string // Path to PEM file
-	ValidFrom  string
-	ValidTo    string
-}
-
-func main() {
-	logger := log.New("verifier")
-
-	cfg, err := parseConfig()
-	if err != nil {
-		logger.Error("configuration error", "err", err)
-		os.Exit(1)
-	}
-
-	logger.Info("verifier starting", "interval", cfg.Interval, "lookback", cfg.Lookback)
-
-	if err := run(cfg, logger); err != nil {
-		logger.Error("verifier failed", "err", err)
-		os.Exit(1)
-	}
+	AgentID   string
+	KeyID     string
+	PubKeyPEM string
+	ValidFrom string
+	ValidTo   string
 }
 
 func parseConfig() (*VerifierConfig, error) {
 	cfg := &VerifierConfig{}
-
-	var configPath string
-	var intervalStr, lookbackStr string
-
-	flag.StringVar(&configPath, "config", "", "Path to YAML config file")
-	flag.StringVar(&cfg.WazuhAPIURL, "wazuh-api-url", "", "Wazuh REST API base URL")
-	flag.StringVar(&cfg.WazuhAPIKey, "wazuh-api-key", "", "Wazuh API key")
-	flag.StringVar(&intervalStr, "interval", "", "Verification interval (e.g., 30s, 1m, 5m)")
-	flag.StringVar(&lookbackStr, "lookback", "", "How far back to fetch batches (e.g., 1h, 24h)")
-	flag.StringVar(&cfg.AlertFile, "alert-file", "", "Path to Wazuh logcollector alert file")
-	flag.StringVar(&cfg.PublicKeyPath, "public-key", "", "Path to default public key PEM (for single agent)")
-	flag.BoolVar(&cfg.GenerateKey, "generate-key", false, "Generate a new key pair and exit")
+	var configPath, interval, heartbeat, publicKeyPath, singleAgentID string
+	flag.StringVar(&configPath, "config", "", "YAML configuration file")
+	flag.StringVar(&cfg.ArchiveFile, "archive-file", "", "Receiver JSONL archive")
+	flag.StringVar(&cfg.AlertFile, "alert-file", "", "Wazuh Logcollector alert JSONL file")
+	flag.StringVar(&cfg.StateFile, "state-file", "", "Durable verifier high-water state")
+	flag.StringVar(&interval, "interval", "", "Verification interval")
+	flag.StringVar(&heartbeat, "heartbeat", "", "Expected signed heartbeat interval")
+	flag.IntVar(&cfg.TruncationFactor, "truncation-factor", 0, "Heartbeat staleness multiplier")
+	flag.StringVar(&publicKeyPath, "public-key", "", "Single-agent public key PEM")
+	flag.StringVar(&singleAgentID, "agent-id", "agent-01", "Agent ID for --public-key")
 	flag.Parse()
 
-	// Load from YAML if provided
 	if configPath != "" {
-		var yamlCfg config.VerifierConfig
-		if err := config.LoadYAML(configPath, &yamlCfg); err != nil {
-			return nil, fmt.Errorf("load config: %w", err)
+		var yamlConfig config.VerifierConfig
+		if err := config.LoadYAML(configPath, &yamlConfig); err != nil {
+			return nil, err
 		}
-		// Override with YAML values if flags not set
-		if cfg.WazuhAPIURL == "" {
-			cfg.WazuhAPIURL = yamlCfg.WazuhAPIURL
+		if cfg.ArchiveFile == "" {
+			cfg.ArchiveFile = yamlConfig.ArchiveFile
 		}
-		if cfg.WazuhAPIKey == "" {
-			cfg.WazuhAPIKey = yamlCfg.WazuhAPIKey
+		if cfg.AlertFile == "" {
+			cfg.AlertFile = yamlConfig.AlertFile
 		}
-		if intervalStr == "" && yamlCfg.Interval != "" {
-			intervalStr = yamlCfg.Interval
+		if cfg.StateFile == "" {
+			cfg.StateFile = yamlConfig.StateFile
 		}
-		if lookbackStr == "" && yamlCfg.Lookback != "" {
-			lookbackStr = yamlCfg.Lookback
+		if interval == "" {
+			interval = yamlConfig.Interval
 		}
-		if cfg.AlertFile == "" && yamlCfg.AlertFile != "" {
-			cfg.AlertFile = yamlCfg.AlertFile
+		if heartbeat == "" {
+			heartbeat = yamlConfig.Heartbeat
 		}
-		// Parse allowlist from YAML
-		for _, a := range yamlCfg.Allowlist {
+		if cfg.TruncationFactor == 0 {
+			cfg.TruncationFactor = yamlConfig.TruncationFactor
+		}
+		for _, entry := range yamlConfig.Allowlist {
 			cfg.Allowlist = append(cfg.Allowlist, AllowlistEntry{
-				AgentID:   a.AgentID,
-				KeyID:     a.KeyID,
-				PubKeyPEM: a.PubKeyPEM,
-				ValidFrom: a.ValidFrom,
-				ValidTo:   a.ValidTo,
+				AgentID: entry.AgentID, KeyID: entry.KeyID, PubKeyPEM: entry.PubKeyPEM,
+				ValidFrom: entry.ValidFrom, ValidTo: entry.ValidTo,
 			})
 		}
 	}
 
-	// Environment overrides
-	if cfg.WazuhAPIURL == "" {
-		if v := os.Getenv("WAZUH_API_URL"); v != "" {
-			cfg.WazuhAPIURL = v
-		}
-	}
-	if cfg.WazuhAPIKey == "" {
-		if v := os.Getenv("WAZUH_API_KEY"); v != "" {
-			cfg.WazuhAPIKey = v
-		}
-	}
-	if intervalStr == "" {
-		if v := os.Getenv("VERIFIER_INTERVAL"); v != "" {
-			intervalStr = v
-		}
-	}
-	if lookbackStr == "" {
-		if v := os.Getenv("VERIFIER_LOOKBACK"); v != "" {
-			lookbackStr = v
-		}
+	overrideString(&cfg.ArchiveFile, "ARCHIVE_FILE")
+	overrideString(&cfg.AlertFile, "ALERT_FILE")
+	overrideString(&cfg.StateFile, "VERIFIER_STATE_FILE")
+	overrideString(&interval, "VERIFIER_INTERVAL")
+	overrideString(&heartbeat, "HEARTBEAT_INTERVAL")
+	overrideString(&publicKeyPath, "PUBLIC_KEY_PATH")
+
+	if cfg.ArchiveFile == "" {
+		cfg.ArchiveFile = "/var/log/tamperlog/batches.jsonl"
 	}
 	if cfg.AlertFile == "" {
-		if v := os.Getenv("ALERT_FILE"); v != "" {
-			cfg.AlertFile = v
-		}
+		cfg.AlertFile = "/var/log/tamperlog/alerts.json"
+	}
+	if cfg.StateFile == "" {
+		cfg.StateFile = "/var/lib/tamperlog/verifier-state.json"
+	}
+	if interval == "" {
+		interval = "5s"
+	}
+	if heartbeat == "" {
+		heartbeat = "10s"
+	}
+	if cfg.TruncationFactor == 0 {
+		cfg.TruncationFactor = 3
 	}
 
-	// Parse durations
 	var err error
-	if intervalStr != "" {
-		cfg.Interval, err = config.ParseDuration(intervalStr)
-		if err != nil {
-			return nil, fmt.Errorf("parse interval: %w", err)
+	cfg.Interval, err = config.ParseDuration(interval)
+	if err != nil || cfg.Interval <= 0 {
+		return nil, fmt.Errorf("invalid verification interval %q", interval)
+	}
+	cfg.Heartbeat, err = config.ParseDuration(heartbeat)
+	if err != nil || cfg.Heartbeat <= 0 {
+		return nil, fmt.Errorf("invalid heartbeat interval %q", heartbeat)
+	}
+	if cfg.TruncationFactor <= 0 {
+		return nil, fmt.Errorf("truncation-factor must be greater than zero")
+	}
+	if len(cfg.Allowlist) == 0 {
+		if publicKeyPath == "" {
+			return nil, fmt.Errorf("an allowlist or --public-key is required")
 		}
-	} else {
-		cfg.Interval = 30 * time.Second // default
+		cfg.Allowlist = []AllowlistEntry{{AgentID: singleAgentID, KeyID: "k1", PubKeyPEM: publicKeyPath}}
 	}
-
-	if lookbackStr != "" {
-		cfg.Lookback, err = config.ParseDuration(lookbackStr)
-		if err != nil {
-			return nil, fmt.Errorf("parse lookback: %w", err)
-		}
-	} else {
-		cfg.Lookback = 1 * time.Hour // default
-	}
-
-	// Validate required fields
-	if cfg.WazuhAPIURL == "" {
-		return nil, fmt.Errorf("wazuh-api-url is required (--wazuh-api-url, WAZUH_API_URL, or config)")
-	}
-	if cfg.WazuhAPIKey == "" {
-		return nil, fmt.Errorf("wazuh-api-key is required (--wazuh-api-key, WAZUH_API_KEY, or config)")
-	}
-	if cfg.AlertFile == "" {
-		return nil, fmt.Errorf("alert-file is required (--alert-file, ALERT_FILE, or config)")
-	}
-	if len(cfg.Allowlist) == 0 && cfg.PublicKeyPath == "" {
-		return nil, fmt.Errorf("at least one allowlist entry or --public-key is required")
-	}
-
-	// If only --public-key provided, create a single allowlist entry
-	if len(cfg.Allowlist) == 0 && cfg.PublicKeyPath != "" {
-		cfg.Allowlist = []AllowlistEntry{
-			{
-				AgentID:   "default",
-				KeyID:     "k1",
-				PubKeyPEM: cfg.PublicKeyPath,
-			},
-		}
-	}
-
 	return cfg, nil
 }
 
-// loadAllowlist loads public keys from PEM files and builds the verifier allowlist.
+func overrideString(target *string, environment string) {
+	if value := os.Getenv(environment); value != "" {
+		*target = value
+	}
+}
+
 func loadAllowlist(entries []AllowlistEntry) ([]verify.AllowlistEntry, error) {
-	var allowlist []verify.AllowlistEntry
-	for _, e := range entries {
-		pubKey, err := crypto.LoadPublicKeyPEM(e.PubKeyPEM)
+	allowlist := make([]verify.AllowlistEntry, 0, len(entries))
+	seen := make(map[string]struct{})
+	for _, entry := range entries {
+		if entry.AgentID == "" || entry.KeyID == "" || entry.PubKeyPEM == "" {
+			return nil, fmt.Errorf("allowlist entries require agent_id, key_id, and public_key_pem")
+		}
+		key := entry.AgentID + "\x00" + entry.KeyID
+		if _, exists := seen[key]; exists {
+			return nil, fmt.Errorf("duplicate allowlist entry for %s/%s", entry.AgentID, entry.KeyID)
+		}
+		seen[key] = struct{}{}
+		publicKey, err := crypto.LoadPublicKeyPEM(entry.PubKeyPEM)
 		if err != nil {
-			return nil, fmt.Errorf("load public key for agent %s key %s: %w", e.AgentID, e.KeyID, err)
+			return nil, fmt.Errorf("load public key for %s/%s: %w", entry.AgentID, entry.KeyID, err)
 		}
-
 		var validFrom, validTo time.Time
-		if e.ValidFrom != "" {
-			validFrom, err = time.Parse(time.RFC3339, e.ValidFrom)
+		if entry.ValidFrom != "" {
+			validFrom, err = time.Parse(time.RFC3339, entry.ValidFrom)
 			if err != nil {
-				return nil, fmt.Errorf("parse valid_from for %s: %w", e.AgentID, err)
+				return nil, fmt.Errorf("valid_from for %s: %w", entry.AgentID, err)
 			}
-		} else {
-			validFrom = time.Time{} // zero time = no lower bound
 		}
-		if e.ValidTo != "" {
-			validTo, err = time.Parse(time.RFC3339, e.ValidTo)
+		if entry.ValidTo != "" {
+			validTo, err = time.Parse(time.RFC3339, entry.ValidTo)
 			if err != nil {
-				return nil, fmt.Errorf("parse valid_to for %s: %w", e.AgentID, err)
+				return nil, fmt.Errorf("valid_to for %s: %w", entry.AgentID, err)
 			}
-		} else {
-			validTo = time.Time{} // zero time = no upper bound
 		}
-
-		// If both zero, set default validity window (1 year from now)
-		if validFrom.IsZero() && validTo.IsZero() {
-			validFrom = time.Now().Add(-24 * time.Hour)
-			validTo = time.Now().Add(365 * 24 * time.Hour)
+		if !validFrom.IsZero() && !validTo.IsZero() && !validFrom.Before(validTo) {
+			return nil, fmt.Errorf("valid_from must precede valid_to for %s", entry.AgentID)
 		}
-
-		allowlist = append(allowlist, verify.AllowlistEntry{
-			AgentID:   e.AgentID,
-			KeyID:     e.KeyID,
-			PubKey:    pubKey,
-			ValidFrom: validFrom,
-			ValidTo:   validTo,
-		})
+		allowlist = append(allowlist, allowlistEntry(entry.AgentID, entry.KeyID, publicKey, validFrom, validTo))
 	}
 	return allowlist, nil
 }
 
+func allowlistEntry(agentID, keyID string, publicKey []byte, validFrom, validTo time.Time) verify.AllowlistEntry {
+	return verify.AllowlistEntry{AgentID: agentID, KeyID: keyID, PubKey: publicKey, ValidFrom: validFrom, ValidTo: validTo}
+}
+
+type verificationService struct {
+	source    batchsource.Source
+	verifier  *verify.Verifier
+	state     *verifierstate.State
+	alerts    *alert.Writer
+	allowlist []verify.AllowlistEntry
+	logger    *slog.Logger
+	seen      map[string]struct{}
+}
+
+func (s *verificationService) runOnce(ctx context.Context) error {
+	documents, err := s.source.Fetch(ctx)
+	if err != nil {
+		return err
+	}
+	startingMarks := make(map[string]verifierstate.Mark, len(s.state.Agents))
+	for agentID, mark := range s.state.Agents {
+		startingMarks[agentID] = mark
+	}
+
+	groups := make(map[string][]*batch.SignedBatch)
+	for _, document := range documents {
+		sb, err := batch.ParseWire(document)
+		if err != nil {
+			if err := s.emit(verify.VerifyError{Kind: verify.HashMismatch, Detail: "invalid stored batch: " + err.Error()}); err != nil {
+				return err
+			}
+			continue
+		}
+		groups[sb.Header.AgentID] = append(groups[sb.Header.AgentID], sb)
+	}
+	present := make(map[string]struct{})
+	for agentID, batches := range groups {
+		sort.SliceStable(batches, func(i, j int) bool { return batches[i].Header.BatchID < batches[j].Header.BatchID })
+		seenBatchIDs := make(map[uint64]struct{})
+		for _, sb := range batches {
+			h := sb.Header
+			if _, duplicate := seenBatchIDs[h.BatchID]; duplicate {
+				if err := s.emit(verify.VerifyError{Kind: verify.SeqDuplicate, AgentID: agentID, BatchID: h.BatchID, Seq: h.FirstSeq, Detail: "duplicate stored batch ID"}); err != nil {
+					return err
+				}
+				continue
+			}
+			seenBatchIDs[h.BatchID] = struct{}{}
+			present[agentBatchKey(agentID, h.BatchID)] = struct{}{}
+
+			highWater, hasHistory := s.verifier.HighWater(agentID)
+			if hasHistory && h.BatchID < highWater.BatchID {
+				continue
+			}
+			result := s.verifier.VerifyBatch(sb)
+			if !result.Valid {
+				for _, failure := range result.Failures {
+					if err := s.emit(failure); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if !hasHistory || h.BatchID > highWater.BatchID {
+				s.state.Set(agentID, result.HighWater)
+				if err := s.state.Save(); err != nil {
+					return err
+				}
+			}
+			s.logger.Info("verification passed", "agent_id", agentID, "batch_id", h.BatchID, "entries", h.Count)
+		}
+	}
+
+	for agentID, mark := range startingMarks {
+		if _, ok := present[agentBatchKey(agentID, mark.BatchID)]; !ok {
+			if err := s.emit(verify.VerifyError{
+				Kind: verify.BatchGap, AgentID: agentID, BatchID: mark.BatchID, Seq: mark.LastSeq,
+				Detail: "previously verified batch is no longer present in the archive",
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	for _, entry := range s.allowlist {
+		if failure := s.verifier.CheckTruncation(entry.AgentID); failure != nil {
+			if err := s.emit(*failure); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *verificationService) emit(failure verify.VerifyError) error {
+	key := strings.Join([]string{string(failure.Kind), failure.AgentID, fmt.Sprint(failure.BatchID), fmt.Sprint(failure.Seq), failure.Detail}, "\x00")
+	if _, exists := s.seen[key]; exists {
+		return nil
+	}
+	if err := s.alerts.Write(failure); err != nil {
+		return err
+	}
+	s.seen[key] = struct{}{}
+	s.logger.Error("tamper verification failed", "kind", failure.Kind, "agent_id", failure.AgentID, "batch_id", failure.BatchID, "seq", failure.Seq, "detail", failure.Detail)
+	return nil
+}
+
+func agentBatchKey(agentID string, batchID uint64) string {
+	return fmt.Sprintf("%s\x00%d", agentID, batchID)
+}
+
 func run(cfg *VerifierConfig, logger *slog.Logger) error {
-	// Load allowlist
 	allowlist, err := loadAllowlist(cfg.Allowlist)
 	if err != nil {
-		return fmt.Errorf("load allowlist: %w", err)
+		return err
 	}
-
-	// Create verifier
-	v := verify.NewVerifier(verify.VerifierConfig{
-		Allowlist:         allowlist,
-		HeartbeatInterval: 10 * time.Second,
-		TruncationFactor:  3,
-		MaxBatchGap:       1,
+	state, err := verifierstate.Load(cfg.StateFile)
+	if err != nil {
+		return err
+	}
+	verifier := verify.NewVerifier(verify.VerifierConfig{
+		Allowlist: allowlist, HeartbeatInterval: cfg.Heartbeat, TruncationFactor: cfg.TruncationFactor,
 	})
+	for agentID, mark := range state.Agents {
+		decoded, err := mark.VerifyMark()
+		if err != nil {
+			return fmt.Errorf("restore %s: %w", agentID, err)
+		}
+		verifier.RestoreHighWater(agentID, decoded)
+	}
+	alertWriter, err := alert.Open(cfg.AlertFile)
+	if err != nil {
+		return err
+	}
+	defer alertWriter.Close()
 
-	// Create clients
-	osClient := opensearch.NewClient(cfg.WazuhAPIURL, cfg.WazuhAPIKey)
-	wazuhClient := wazuh.NewClient(cfg.WazuhAPIURL, cfg.WazuhAPIKey)
-
-	// Shutdown signal handling
-	ctx, cancel := context.WithCancel(context.Background())
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-sigCh
-		logger.Info("shutdown signal received")
-		cancel()
-	}()
-
-	// Track last verified batch per agent to avoid re-verifying
-	lastVerified := make(map[string]uint64)
-
-	// Main verification loop
-	ticker := time.NewTicker(cfg.Interval)
-	defer ticker.Stop()
-
-	// Run once immediately
-	if err := verifyOnce(ctx, osClient, wazuhClient, v, logger, lastVerified, cfg.Lookback); err != nil {
+	service := &verificationService{
+		source: batchsource.FileSource{Path: cfg.ArchiveFile}, verifier: verifier, state: state,
+		alerts: alertWriter, allowlist: allowlist, logger: logger, seen: make(map[string]struct{}),
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := service.runOnce(ctx); err != nil && ctx.Err() == nil {
 		logger.Error("verification cycle failed", "err", err)
 	}
-
+	ticker := time.NewTicker(cfg.Interval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			logger.Info("verifier shutting down")
 			return nil
 		case <-ticker.C:
-			if err := verifyOnce(ctx, osClient, wazuhClient, v, logger, lastVerified, cfg.Lookback); err != nil {
+			if err := service.runOnce(ctx); err != nil && ctx.Err() == nil {
 				logger.Error("verification cycle failed", "err", err)
 			}
 		}
 	}
 }
 
-func verifyOnce(ctx context.Context, osClient *opensearch.Client, wazuhClient *wazuh.Client, verifier *verify.Verifier, logger *slog.Logger, lastVerified map[string]uint64, lookback time.Duration) error {
-	now := time.Now()
-	from := now.Add(-lookback)
-
-	// Fetch batches for all agents in the time window
-	batches, err := osClient.FetchBatches(ctx, "", from, now)
+func main() {
+	logger := log.New("verifier")
+	cfg, err := parseConfig()
 	if err != nil {
-		return fmt.Errorf("fetch batches: %w", err)
+		logger.Error("configuration error", "err", err)
+		os.Exit(1)
 	}
-
-	logger.Info("fetched batches", "count", len(batches))
-
-	// Process each batch
-	for _, batchData := range batches {
-		// Parse the batch (agent's wire format from batch.ToWire)
-		sb, err := parseWireBatch(batchData)
-		if err != nil {
-			logger.Error("failed to parse batch", "err", err)
-			continue
-		}
-
-		// Verify the batch
-		result := verifier.VerifyBatch(sb)
-
-		if !result.Valid {
-			logger.Error("verification failed",
-				"agent", sb.Header.AgentID,
-				"batch_id", sb.Header.BatchID,
-				"failures", result.Failures,
-			)
-
-			// Inject CRITICAL alert for each failure
-			for _, failure := range result.Failures {
-				alert := apitypes.AlertRequest{
-					AgentID:   failure.AgentID,
-					RuleID:    "100001", // Custom rule ID for tamper detection
-					Level:     15,       // CRITICAL
-					Message:   fmt.Sprintf("Tamper-evident log verification failed: %s", failure.Detail),
-					BatchID:   fmt.Sprintf("%d", failure.BatchID),
-					Reason:    string(failure.Kind),
-					FirstBad:  int(failure.Seq),
-					Timestamp: time.Now().UTC().Format(time.RFC3339),
-				}
-
-				alertBytes, _ := json.Marshal(alert)
-				if err := wazuhClient.InjectAlert(failure.AgentID, alertBytes); err != nil {
-					logger.Error("failed to inject alert", "err", err)
-				} else {
-					logger.Info("injected CRITICAL alert", "agent", failure.AgentID, "kind", failure.Kind)
-				}
-			}
-		} else {
-			logger.Info("verification passed",
-				"agent", sb.Header.AgentID,
-				"batch_id", sb.Header.BatchID,
-				"entries", sb.Header.Count,
-			)
-		}
+	logger.Info("verifier starting", "archive", cfg.ArchiveFile, "interval", cfg.Interval)
+	if err := run(cfg, logger); err != nil {
+		logger.Error("verifier failed", "err", err)
+		os.Exit(1)
 	}
-
-	return nil
-}
-
-// parseWireBatch parses the agent's wire format (from batch.ToWire) into internal SignedBatch.
-func parseWireBatch(data []byte) (*batch.SignedBatch, error) {
-	var wire struct {
-		Header struct {
-			Version         int    `json:"version"`
-			Kind            uint8  `json:"kind"`
-			AgentID         string `json:"agent_id"`
-			KeyID           string `json:"key_id"`
-			BatchID         uint64 `json:"batch_id"`
-			FirstSeq        uint64 `json:"first_seq"`
-			LastSeq         uint64 `json:"last_seq"`
-			Count           uint64 `json:"count"`
-			FirstPrevHash   string `json:"first_prev_hash"`
-			LastHash        string `json:"last_hash"`
-			PrevBatchHash   string `json:"prev_batch_hash"`
-			CreatedNs       int64  `json:"created_ns"`
-		} `json:"header"`
-		Signature string `json:"signature"`
-		Entries   []struct {
-			Seq          uint64 `json:"seq"`
-			TimestampNs  int64  `json:"timestamp_ns"`
-			Source       string `json:"source"`
-			RawB64       string `json:"raw_b64"`
-			PrevHash     string `json:"prev_hash"`
-			Hash         string `json:"hash"`
-		} `json:"entries"`
-	}
-
-	if err := json.Unmarshal(data, &wire); err != nil {
-		return nil, fmt.Errorf("unmarshal wire batch: %w", err)
-	}
-
-	// Parse header fields
-	var firstPrevHash, lastHash, prevBatchHash chain.Hash
-	if err := decodeHex(wire.Header.FirstPrevHash, firstPrevHash[:]); err != nil {
-		return nil, fmt.Errorf("decode first_prev_hash: %w", err)
-	}
-	if err := decodeHex(wire.Header.LastHash, lastHash[:]); err != nil {
-		return nil, fmt.Errorf("decode last_hash: %w", err)
-	}
-	if err := decodeHex(wire.Header.PrevBatchHash, prevBatchHash[:]); err != nil {
-		return nil, fmt.Errorf("decode prev_batch_hash: %w", err)
-	}
-
-	// Parse signature
-	sig, err := hex.DecodeString(wire.Signature)
-	if err != nil {
-		return nil, fmt.Errorf("decode signature: %w", err)
-	}
-
-	// Parse entries
-	entries := make([]chain.Entry, len(wire.Entries))
-	for i, e := range wire.Entries {
-		raw, err := hex.DecodeString(e.RawB64)
-		if err != nil {
-			return nil, fmt.Errorf("decode raw for entry %d: %w", i, err)
-		}
-		var prevHash, hash chain.Hash
-		if err := decodeHex(e.PrevHash, prevHash[:]); err != nil {
-			return nil, fmt.Errorf("decode prev_hash for entry %d: %w", i, err)
-		}
-		if err := decodeHex(e.Hash, hash[:]); err != nil {
-			return nil, fmt.Errorf("decode hash for entry %d: %w", i, err)
-		}
-
-		entries[i] = chain.Entry{
-			AgentID:     wire.Header.AgentID,
-			Seq:         e.Seq,
-			TimestampNs: e.TimestampNs,
-			Source:      e.Source,
-			Raw:         raw,
-			PrevHash:    prevHash,
-			Hash:        hash,
-		}
-	}
-
-	h := batch.Header{
-		Kind:          batch.Kind(wire.Header.Kind),
-		AgentID:       wire.Header.AgentID,
-		KeyID:         wire.Header.KeyID,
-		BatchID:       wire.Header.BatchID,
-		FirstSeq:      wire.Header.FirstSeq,
-		LastSeq:       wire.Header.LastSeq,
-		Count:         wire.Header.Count,
-		FirstPrevHash: firstPrevHash,
-		LastHash:      lastHash,
-		PrevBatchHash: prevBatchHash,
-		CreatedNs:     wire.Header.CreatedNs,
-	}
-
-	return &batch.SignedBatch{
-		Header:    h,
-		Signature: sig,
-		Entries:   entries,
-	}, nil
-}
-
-// decodeHex decodes a hex string into a byte slice.
-func decodeHex(s string, dst []byte) error {
-	if len(s) != len(dst)*2 {
-		return fmt.Errorf("hex length mismatch: expected %d, got %d", len(dst)*2, len(s))
-	}
-	_, err := hex.Decode(dst, []byte(s))
-	return err
-}
-
-func parseBatchID(s string) uint64 {
-	var num uint64
-	for _, c := range s {
-		if c >= '0' && c <= '9' {
-			num = num*10 + uint64(c-'0')
-		}
-	}
-	if num == 0 {
-		h := sha256.Sum256([]byte(s))
-		return uint64(h[0])<<56 | uint64(h[1])<<48 | uint64(h[2])<<40 | uint64(h[3])<<32 |
-			uint64(h[4])<<24 | uint64(h[5])<<16 | uint64(h[6])<<8 | uint64(h[7])
-	}
-	return num
 }

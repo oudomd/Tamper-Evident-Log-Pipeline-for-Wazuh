@@ -1,34 +1,87 @@
-# Tamper-Evident Log Pipeline — Project Brief
+# Tamper-Evident Log Pipeline — Architecture
 
-## Project Description
+## Purpose
 
-The **Tamper-Evident Log Pipeline** is a cybersecurity system that mathematically proves security logs have not been altered by attackers. It addresses a critical blind spot in traditional SIEM solutions: when attackers compromise a system, they often delete or modify logs to cover their tracks, and existing tools cannot reliably detect this.
+The project detects post-collection modification, deletion, reordering, replay, and truncation of security logs. It adds cryptographic evidence to existing Wazuh infrastructure rather than replacing Wazuh.
 
-The system works by attaching cryptographic proof to every log entry as it is generated. Each log is linked to the previous one through a hash chain (similar to blockchain technology), and batches of logs are digitally signed. If any log is deleted, modified, or reordered — whether on the endpoint, during transmission, or inside the SIEM database — the cryptographic verification fails and a critical alert is raised.
+## Components
 
-Rather than building a custom SIEM, the project integrates with **Wazuh**, an industry-standard open-source SIEM, adding the missing tamper-evidence capability on top of existing infrastructure.
+### Agent (`cmd/agent`)
 
-## What the System Does
+Runs on each monitored endpoint:
 
-- **Agent Service** (runs on the monitored endpoint): watches real log files, builds a cryptographic chain of evidence, signs batches, and forwards them to the SIEM
-- **Verifier Service** (runs on the SIEM server): periodically re-validates the stored logs using cryptography, and injects alerts back into the SIEM when tampering is detected
-- **Full Observability**: every cryptographic operation and component interaction is logged and visible, making the system transparent and educational
+1. Follows configured files and emits only complete lines.
+2. Handles missing files, copytruncate, inode rotation, and oversized-line markers.
+3. Journals each line and its file cursor before chaining it.
+4. Computes a per-agent SHA-256 entry chain.
+5. Creates and Ed25519-signs contiguous data batches and heartbeats.
+6. Persists exact signed wire payloads before transmission.
+7. Retries delivery and advances acknowledged state only after a matching receiver acknowledgement.
 
-## High-Level Architecture
+### Receiver (`cmd/receiver`)
 
+Runs on the trusted SIEM host:
+
+1. Accepts `POST /v1/batches` with an optional bearer token and an 8 MiB limit.
+2. Strictly parses the versioned JSON wire format.
+3. Computes the canonical batch-header hash.
+4. Returns an existing acknowledgement for an identical retry.
+5. Returns `409 Conflict` when an agent/batch ID is reused with different content.
+6. Appends compact JSON to `batches.jsonl` and synchronizes it before acknowledging.
+
+### Verifier (`cmd/verifier`)
+
+Runs on the trusted SIEM host:
+
+1. Reads the complete receiver archive each cycle.
+2. Groups documents by agent and sorts them by batch ID.
+3. Checks allowlisted keys and Ed25519 signatures before trusting header fields.
+4. Recomputes every entry hash and checks sequence/link continuity.
+5. Checks batch IDs, previous batch hashes, cross-batch sequence numbers, and chain heads.
+6. Revalidates the latest previously verified batch and alerts if it disappears.
+7. Detects stale signed batches using the heartbeat interval and truncation factor.
+8. Atomically persists per-agent high-water marks.
+9. Appends level-15 JSON alerts to `alerts.json`.
+
+### Wazuh
+
+Logcollector monitors both `batches.jsonl` and `alerts.json`. The supplied custom decoder maps nested `tamperlog` fields, and rules `100001`–`100009` produce critical alerts for each verification failure category.
+
+## Data flow
+
+```text
+Monitored endpoint                         Trusted Wazuh Manager host
+┌──────────────┐                           ┌─────────────────────────┐
+│ Log files    │                           │ Receiver                │
+│     │        │    POST /v1/batches       │  - idempotency          │
+│     ▼        │ ────────────────────────▶ │  - durable archive      │
+│ Agent        │ ◀──────────────────────── │  - signed batch ack     │
+│  - tail      │       matching ack        └───────────┬─────────────┘
+│  - spool     │                                       ▼
+│  - chain     │                                batches.jsonl
+│  - sign      │                                       │
+└──────────────┘                         ┌─────────────┴─────────────┐
+                                         ▼                           ▼
+                                      Verifier                 Wazuh Logcollector
+                                         │                           │
+                                         ▼                           ▼
+                                    alerts.json ───────────────▶ Wazuh rules/alerts
 ```
-Endpoint VM                          Wazuh SIEM Server
-┌───────────────┐                   ┌──────────────────────┐
-│  Log Files    │                   │                      │
-│  (auth, web)  │                   │   Wazuh API          │
-│       │       │                   │      ↓               │
-│       ▼       │    HTTPS POST     │   OpenSearch         │
-│    Agent      │ ────────────────▶ │      ↑               │
-│  (tail+chain  │                   │   Verifier           │
-│   +sign+send) │                   │      ↓               │
-└───────────────┘                   │   CRITICAL Alert     │
-                                    │      ↓               │
-                                    │   Dashboard          │
-                                    └──────────────────────┘
-```
 
+## Trust boundaries
+
+- The signature, not TLS, is the log-authenticity trust anchor. TLS and bearer tokens protect the ingestion channel.
+- The agent private key must remain on the endpoint; the verifier has only pinned public keys.
+- The receiver archive, verifier state, allowlist, and alert file are trusted-host assets and require appropriate filesystem permissions.
+- The current implementation verifies the receiver archive. It does not independently re-read and compare OpenSearch documents, so OpenSearch-only modifications are outside the current detection path.
+
+## Storage formats
+
+- **Agent journal**: pending source entries with sequence, timestamp, inode, and offset.
+- **Agent batch spool**: exact signed JSON payloads awaiting acknowledgement.
+- **Agent state**: last acknowledged entry/batch chain positions and durable file cursors.
+- **Receiver archive**: one complete wire batch per JSON line.
+- **Verifier state**: per-agent last verified batch ID/hash, entry sequence/hash, creation time, and verification time.
+- **Alert file**: one nested `tamperlog` JSON object per verification failure.
+
+See `docs/design.md` for canonical encoding and protocol details and `docs/threat-model.md` for security limitations.

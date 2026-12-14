@@ -1,71 +1,75 @@
-// Package config loads configuration from YAML files with environment variable overrides.
+// Package config defines YAML configuration shared by the services.
 package config
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"time"
 
 	"gopkg.in/yaml.v3"
 )
 
-// AgentConfig holds configuration for the tamper-evident log agent.
+// AgentConfig is the optional YAML representation of agent settings.
 type AgentConfig struct {
-	WazuhAPIURL  string `yaml:"wazuh_api_url" env:"WAZUH_API_URL"`
-	WazuhAPIKey  string `yaml:"wazuh_api_key" env:"WAZUH_API_KEY"`
-	AgentID      string `yaml:"agent_id" env:"AGENT_ID"`
-	KeyPath      string `yaml:"key_path" env:"KEY_PATH"`
-	LogPaths     string `yaml:"log_paths" env:"LOG_PATHS"` // comma-separated
-	SpoolDir     string `yaml:"spool_dir" env:"SPOOL_DIR"`
-	MaxEntries   int    `yaml:"max_entries" env:"MAX_ENTRIES"`
-	MaxAge       string `yaml:"max_age" env:"MAX_AGE"`
-	BatchTimeout string `yaml:"batch_timeout" env:"BATCH_TIMEOUT"`
+	ReceiverURL   string `yaml:"receiver_url"`
+	ReceiverToken string `yaml:"receiver_token"`
+	AgentID       string `yaml:"agent_id"`
+	KeyPath       string `yaml:"key_path"`
+	StatePath     string `yaml:"state_path"`
+	LogPaths      string `yaml:"log_paths"`
+	SpoolDir      string `yaml:"spool_dir"`
+	MaxEntries    int    `yaml:"max_entries"`
+	MaxAge        string `yaml:"max_age"`
+	Heartbeat     string `yaml:"heartbeat"`
 }
 
-// AllowlistEntry represents a trusted agent and its public key.
+// AllowlistEntry pins a trusted agent public key.
 type AllowlistEntry struct {
-	AgentID  string `yaml:"agent_id"`
-	KeyID    string `yaml:"key_id"`
-	PubKeyPEM string `yaml:"public_key_pem"` // Path to PEM file or inline PEM
-	ValidFrom string `yaml:"valid_from,omitempty"` // RFC3339
-	ValidTo   string `yaml:"valid_to,omitempty"`   // RFC3339
+	AgentID   string `yaml:"agent_id"`
+	KeyID     string `yaml:"key_id"`
+	PubKeyPEM string `yaml:"public_key_pem"`
+	ValidFrom string `yaml:"valid_from,omitempty"`
+	ValidTo   string `yaml:"valid_to,omitempty"`
 }
 
-// VerifierConfig holds configuration for the tamper-evident log verifier.
+// VerifierConfig is the verifier YAML file schema.
 type VerifierConfig struct {
-	WazuhAPIURL  string           `yaml:"wazuh_api_url" env:"WAZUH_API_URL"`
-	WazuhAPIKey  string           `yaml:"wazuh_api_key" env:"WAZUH_API_KEY"`
-	Allowlist    []AllowlistEntry `yaml:"allowlist"`
-	Interval     string           `yaml:"interval" env:"VERIFIER_INTERVAL"`
-	Lookback     string           `yaml:"lookback" env:"VERIFIER_LOOKBACK"` // e.g., "1h", "24h"
-	AlertFile    string           `yaml:"alert_file" env:"ALERT_FILE"`       // Path to Wazuh logcollector file
+	ArchiveFile      string           `yaml:"archive_file"`
+	AlertFile        string           `yaml:"alert_file"`
+	StateFile        string           `yaml:"state_file"`
+	Interval         string           `yaml:"interval"`
+	Heartbeat        string           `yaml:"heartbeat"`
+	TruncationFactor int              `yaml:"truncation_factor"`
+	Allowlist        []AllowlistEntry `yaml:"allowlist"`
 }
 
-// ParseDuration parses a duration string (e.g., "30s", "1h", "24h").
-func ParseDuration(s string) (time.Duration, error) {
-	if s == "" {
+// ParseDuration parses a Go duration such as 30s or 24h.
+func ParseDuration(value string) (time.Duration, error) {
+	if value == "" {
 		return 0, fmt.Errorf("empty duration")
 	}
-	return time.ParseDuration(s)
+	return time.ParseDuration(value)
 }
 
-// LoadYAML loads a YAML config file into the provided struct.
+// LoadYAML strictly loads a YAML configuration file.
 func LoadYAML(path string, out interface{}) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("read config %s: %w", path, err)
 	}
-	if err := yaml.Unmarshal(data, out); err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(out); err != nil {
 		return fmt.Errorf("parse config %s: %w", path, err)
 	}
-	return nil
-}
-
-// LoadEnv applies environment variable overrides to a config struct.
-// It looks for tags in the form `env:"VAR_NAME"`.
-func LoadEnv(out interface{}) error {
-	// Environment override is intentionally simple: each field with an `env`
-	// tag is replaced if the corresponding env var is set.
-	// Reflection-based implementation kept minimal for auditability.
+	var extra interface{}
+	if err := decoder.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("parse config %s: multiple YAML documents are not allowed", path)
+		}
+		return fmt.Errorf("parse config %s: %w", path, err)
+	}
 	return nil
 }

@@ -1,4 +1,5 @@
 package canonical
+
 import "io"
 
 import (
@@ -50,24 +51,30 @@ func TestEncoderBasics(t *testing.T) {
 	}
 }
 
+func TestSumIsIndependentAfterEncoderReuse(t *testing.T) {
+	e := NewEncoder()
+	e.U8(1)
+	first := e.Sum()
+	e.U8(2)
+	second := e.Sum()
+	if first[0] != 1 || second[0] != 2 {
+		t.Fatalf("Sum aliases reused buffer: first=%v second=%v", first, second)
+	}
+}
+
 // TestEncoderErrors tests error conditions.
 func TestEncoderErrors(t *testing.T) {
-	// Bytes too long
-	e := NewEncoder()
-	err := e.Bytes(make([]byte, MaxLen+1))
-	if err == nil {
-		t.Fatal("expected error for oversized bytes")
+	// Exercise the overflow check without allocating 4 GiB.
+	if err := CheckLength(int(uint64(MaxLen) + 1)); err == nil {
+		t.Fatal("expected error for oversized length")
 	}
-
-	// String too long
-	err = e.String(string(make([]byte, MaxLen+1)))
-	if err == nil {
-		t.Fatal("expected error for oversized string")
+	if err := CheckLength(-1); err == nil {
+		t.Fatal("expected error for negative length")
 	}
 
 	// Decoder truncated
 	d := NewDecoder([]byte{0x01})
-	_, err = d.ReadU64()
+	_, err := d.ReadU64()
 	if err != io.ErrUnexpectedEOF {
 		t.Fatal("expected ErrUnexpectedEOF for truncated U64")
 	}
@@ -112,11 +119,12 @@ func TestKnownAnswerGenesis(t *testing.T) {
 // TestKnownAnswerEntry reproduces h_1 from design.md §5.1.
 //
 // Inputs:
-//   agent_id = "agent-01"
-//   seq = 1
-//   timestamp_ns = 1700000000000000000
-//   source = "/var/log/auth.log"
-//   raw = "Dec  8 10:00:01 host sshd[1]: Accepted publickey for alice" (note two spaces after "Dec")
+//
+//	agent_id = "agent-01"
+//	seq = 1
+//	timestamp_ns = 1700000000000000000
+//	source = "/var/log/auth.log"
+//	raw = "Dec  8 10:00:01 host sshd[1]: Accepted publickey for alice" (note two spaces after "Dec")
 //
 // Expected: h_1 = 197afa34663072a11ad4882df19d48cf1fe264d4e083d2e16057be7e26e7363e
 func TestKnownAnswerEntry(t *testing.T) {

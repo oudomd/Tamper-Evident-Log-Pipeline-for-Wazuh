@@ -66,11 +66,21 @@ func (e *Encoder) Fixed32(h [32]byte) *Encoder {
 	return e
 }
 
+// CheckLength validates that a value can be encoded with the u32 length prefix.
+// It is exported separately so the overflow path can be tested without
+// allocating a multi-gigabyte slice.
+func CheckLength(n int) error {
+	if n < 0 || uint64(n) > MaxLen {
+		return errors.New("bytes length exceeds MaxUint32")
+	}
+	return nil
+}
+
 // Bytes writes a byte slice with a u32 length prefix.
 // Returns error if len(b) > MaxLen.
 func (e *Encoder) Bytes(b []byte) error {
-	if len(b) > MaxLen {
-		return errors.New("bytes length exceeds MaxUint32")
+	if err := CheckLength(len(b)); err != nil {
+		return err
 	}
 	var lenBuf [4]byte
 	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(b)))
@@ -86,7 +96,7 @@ func (e *Encoder) String(s string) error {
 
 // Sum returns the encoded bytes and resets the encoder for reuse.
 func (e *Encoder) Sum() []byte {
-	out := e.buf
+	out := append([]byte(nil), e.buf...)
 	e.buf = e.buf[:0]
 	return out
 }
