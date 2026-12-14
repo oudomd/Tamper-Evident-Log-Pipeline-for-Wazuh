@@ -1,8 +1,9 @@
 // Package chain implements the SHA-256 hash chain for tamper-evident log entries.
 //
 // Each entry is linked to its predecessor via:
-//   h_i = SHA256("tamperlog/entry/v1\x00" || fixed32(h_{i-1}) || u64(seq) || i64(timestamp_ns)
-//              || string(agent_id) || string(source) || bytes(raw))
+//
+//	h_i = SHA256("tamperlog/entry/v1\x00" || fixed32(h_{i-1}) || u64(seq) || i64(timestamp_ns)
+//	           || string(agent_id) || string(source) || bytes(raw))
 //
 // Genesis: h_0 = SHA256("tamperlog/genesis/v1\x00" || string(agent_id))
 //
@@ -78,26 +79,36 @@ func Link(prev Hash, entry Entry) (Entry, error) {
 }
 
 // VerifyChain walks entries in sequence order, recomputing each hash and
-// comparing to the stored Hash. Returns (valid, firstBadIndex, reason).
-// Valid if all hashes match and seq is contiguous (increments by 1).
+// comparing to the stored Hash. The first entry must link to the agent genesis.
+// Returns (valid, firstBadIndex, reason).
 func VerifyChain(entries []Entry) (bool, int, string) {
+	if len(entries) == 0 {
+		return false, -1, "empty chain"
+	}
+	return VerifyChainFrom(entries, Genesis(entries[0].AgentID))
+}
+
+// VerifyChainFrom verifies a contiguous run of entries whose first entry must
+// link to expectedFirstPrev. For the first batch this is the agent genesis;
+// for later batches it is the hash of the previous batch's last entry.
+func VerifyChainFrom(entries []Entry, expectedFirstPrev Hash) (bool, int, string) {
 	if len(entries) == 0 {
 		return false, -1, "empty chain"
 	}
 
 	for i, entry := range entries {
 		if i == 0 {
-			// First entry: prev_hash must equal genesis
-			gen := Genesis(entry.AgentID)
-			if !constantTimeEqual(entry.PrevHash[:], gen[:]) {
-				return false, i, "CHAIN_BREAK: genesis mismatch"
+			if !constantTimeEqual(entry.PrevHash[:], expectedFirstPrev[:]) {
+				return false, i, "CHAIN_BREAK: first prev_hash mismatch"
 			}
 		} else {
-			// Check seq continuity
-			if entry.Seq != entries[i-1].Seq+1 {
+			prevSeq := entries[i-1].Seq
+			if entry.Seq == prevSeq {
+				return false, i, "SEQ_DUPLICATE"
+			}
+			if entry.Seq != prevSeq+1 {
 				return false, i, "SEQ_GAP"
 			}
-			// Check prev_hash links to previous entry's hash
 			if !constantTimeEqual(entry.PrevHash[:], entries[i-1].Hash[:]) {
 				return false, i, "CHAIN_BREAK: prev_hash mismatch"
 			}

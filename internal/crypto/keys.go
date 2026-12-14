@@ -17,8 +17,8 @@ const PrivateKeyPEMType = "ED25519 PRIVATE KEY"
 // PublicKeyPEMType is the PEM block type for Ed25519 public keys.
 const PublicKeyPEMType = "PUBLIC KEY"
 
-// GenerateKey creates a new Ed25519 key pair and returns the private and
-// public keys as DER-encoded byte slices.
+// GenerateKey creates a new Ed25519 key pair and returns raw private and
+// public keys in the formats used by crypto/ed25519.
 func GenerateKey() (priv []byte, pub []byte, err error) {
 	pubKey, privKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -40,7 +40,7 @@ func SavePrivateKeyPEM(path string, priv ed25519.PrivateKey) error {
 		Bytes: der,
 	}
 
-	return writePEMFile(path, block)
+	return writePEMFile(path, block, 0600)
 }
 
 // LoadPrivateKeyPEM reads an Ed25519 private key from a PEM file.
@@ -83,7 +83,7 @@ func SavePublicKeyPEM(path string, pub ed25519.PublicKey) error {
 		Bytes: der,
 	}
 
-	return writePEMFile(path, block)
+	return writePEMFile(path, block, 0644)
 }
 
 // LoadPublicKeyPEM reads an Ed25519 public key from a PEM file.
@@ -114,8 +114,8 @@ func LoadPublicKeyPEM(path string) (ed25519.PublicKey, error) {
 }
 
 // writePEMFile writes a PEM block to path with the given file mode.
-func writePEMFile(path string, block *pem.Block) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+func writePEMFile(path string, block *pem.Block, mode os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", path, err)
 	}

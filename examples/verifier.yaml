@@ -1,0 +1,14 @@
+archive_file: /var/log/tamperlog/batches.jsonl
+alert_file: /var/log/tamperlog/alerts.json
+state_file: /var/lib/tamperlog/verifier-state.json
+interval: 5s
+heartbeat: 10s
+truncation_factor: 3
+
+allowlist:
+  - agent_id: agent-01
+    key_id: k1
+    public_key_pem: /etc/tamperlog/agent-01.pub
+    # Optional RFC3339 key-validity bounds:
+    # valid_from: "2026-01-01T00:00:00Z"
+    # valid_to: "2027-01-01T00:00:00Z"

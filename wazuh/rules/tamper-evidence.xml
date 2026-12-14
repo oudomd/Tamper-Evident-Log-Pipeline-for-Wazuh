@@ -3,7 +3,7 @@
 <group name="tamper-evidence,">
   <!-- CRITICAL: Tamper-evident log verification failed -->
   <rule id="100001" level="15">
-    <decoded_as>json</decoded_as>
+    <decoded_as>tamper-evidence</decoded_as>
     <field name="tamper.rule_id">100001</field>
     <description>TAMPER DETECTED: Tamper-evident log verification failed</description>
     <options>alert_by_email</options>

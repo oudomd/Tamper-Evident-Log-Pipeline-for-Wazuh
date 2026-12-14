@@ -7,292 +7,207 @@ import (
 
 	"github.com/sherlocked/tamper-evident-log-pipeline/internal/batch"
 	"github.com/sherlocked/tamper-evident-log-pipeline/internal/chain"
-	"github.com/sherlocked/tamper-evident-log-pipeline/internal/crypto"
 )
 
-func TestFailureKindConstants(t *testing.T) {
-	kinds := []FailureKind{
-		HashMismatch,
-		ChainBreak,
-		SeqGap,
-		SeqDuplicate,
-		BadSignature,
-		BatchGap,
-		Truncation,
-		UnknownAgent,
-	}
-	for _, k := range kinds {
-		if k == "" {
-			t.Errorf("empty FailureKind")
+const testAgent = "agent-01"
+
+func newTestVerifier(agentID string, public ed25519.PublicKey, now func() time.Time) *Verifier {
+	return NewVerifier(VerifierConfig{
+		Allowlist:         []AllowlistEntry{{AgentID: agentID, KeyID: "k1", PubKey: public}},
+		HeartbeatInterval: 10 * time.Second,
+		TruncationFactor:  3,
+		Now:               now,
+	})
+}
+
+func signedData(t *testing.T, private ed25519.PrivateKey, batchID, firstSeq, count uint64, previous, previousBatch chain.Hash, timestamp int64) *batch.SignedBatch {
+	t.Helper()
+	entries := make([]chain.Entry, count)
+	head := previous
+	for i := range entries {
+		linked, err := chain.Link(head, chain.Entry{
+			AgentID: testAgent, Seq: firstSeq + uint64(i), TimestampNs: timestamp + int64(i),
+			Source: "/var/log/auth.log", Raw: []byte("log line"),
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
+		entries[i] = linked
+		head = linked.Hash
+	}
+	sb, err := batch.NewDataBatch(testAgent, "k1", batchID, entries, previousBatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb.Signature, err = sb.Header.Sign(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sb
+}
+
+func signedHeartbeat(t *testing.T, private ed25519.PrivateKey, batchID, nextSeq uint64, head, previousBatch chain.Hash) *batch.SignedBatch {
+	t.Helper()
+	sb, err := batch.NewHeartbeatBatch(testAgent, "k1", batchID, head, nextSeq, previousBatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb.Signature, err = sb.Header.Sign(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sb
+}
+
+func requireValid(t *testing.T, result VerifyResult) {
+	t.Helper()
+	if !result.Valid {
+		t.Fatalf("expected valid result, got %v", result.Failures)
 	}
 }
 
-func TestVerifyErrorError(t *testing.T) {
-	err := &VerifyError{
-		Kind:    HashMismatch,
-		AgentID: "agent-01",
-		BatchID: 5,
-		Seq:     42,
-		Detail:  "hash mismatch at seq 42",
+func requireFailure(t *testing.T, result VerifyResult, kind FailureKind) {
+	t.Helper()
+	if result.Valid || len(result.Failures) == 0 || result.Failures[0].Kind != kind {
+		t.Fatalf("expected %s, got valid=%v failures=%v", kind, result.Valid, result.Failures)
 	}
-	s := err.Error()
-	if s == "" {
-		t.Fatal("Error() returned empty string")
+}
+
+func TestFailureKindConstants(t *testing.T) {
+	for _, kind := range []FailureKind{HashMismatch, ChainBreak, SeqGap, SeqDuplicate, BadSignature, BatchGap, Truncation, UnknownAgent} {
+		if kind == "" {
+			t.Fatal("empty failure kind")
+		}
 	}
 }
 
 func TestVerifyErrorIs(t *testing.T) {
-	err1 := &VerifyError{Kind: HashMismatch}
-	err2 := &VerifyError{Kind: HashMismatch}
-	err3 := &VerifyError{Kind: BadSignature}
-
-	if !err1.Is(err2) {
-		t.Fatal("VerifyError.Is should return true for same kind")
+	if !(&VerifyError{Kind: HashMismatch}).Is(&VerifyError{Kind: HashMismatch}) {
+		t.Fatal("same failure kinds should match")
 	}
-	if err1.Is(err3) {
-		t.Fatal("VerifyError.Is should return false for different kind")
+	if (&VerifyError{Kind: HashMismatch}).Is(&VerifyError{Kind: BatchGap}) {
+		t.Fatal("different failure kinds should not match")
 	}
 }
 
 func TestDefaultVerifierConfig(t *testing.T) {
-	config := DefaultVerifierConfig()
-	if config.HeartbeatInterval != 10*time.Second {
-		t.Errorf("expected 10s heartbeat, got %v", config.HeartbeatInterval)
-	}
-	if config.TruncationFactor != 3 {
-		t.Errorf("expected factor 3, got %d", config.TruncationFactor)
-	}
-	if config.MaxBatchGap != 1 {
-		t.Errorf("expected max gap 1, got %d", config.MaxBatchGap)
+	cfg := DefaultVerifierConfig()
+	if cfg.HeartbeatInterval != 10*time.Second || cfg.TruncationFactor != 3 || cfg.Now == nil {
+		t.Fatalf("unexpected defaults: %#v", cfg)
 	}
 }
 
-func TestNewVerifier(t *testing.T) {
-	_, pub, _ := crypto.GenerateKey()
-	v := NewVerifier(VerifierConfig{
-		Allowlist: []AllowlistEntry{
-			{AgentID: "agent-01", KeyID: "k1", PubKey: pub, ValidFrom: time.Now().Add(-time.Hour), ValidTo: time.Now().Add(time.Hour)},
-		},
+func TestMultipleDataBatchesAndHeartbeat(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(nil)
+	verifier := newTestVerifier(testAgent, public, time.Now)
+
+	first := signedData(t, private, 1, 1, 3, chain.Genesis(testAgent), batch.BatchGenesis(testAgent), 100)
+	requireValid(t, verifier.VerifyBatch(first))
+	firstHash, _ := first.Header.Hash()
+
+	heartbeat := signedHeartbeat(t, private, 2, 4, first.Header.LastHash, firstHash)
+	requireValid(t, verifier.VerifyBatch(heartbeat))
+	heartbeatHash, _ := heartbeat.Header.Hash()
+
+	second := signedData(t, private, 3, 4, 2, first.Header.LastHash, heartbeatHash, 200)
+	requireValid(t, verifier.VerifyBatch(second))
+
+	mark, ok := verifier.HighWater(testAgent)
+	if !ok || mark.BatchID != 3 || mark.LastSeq != 5 || mark.LastHash != second.Header.LastHash {
+		t.Fatalf("unexpected high-water mark: %#v", mark)
+	}
+}
+
+func TestBatchGap(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(nil)
+	verifier := newTestVerifier(testAgent, public, time.Now)
+	first := signedData(t, private, 1, 1, 1, chain.Genesis(testAgent), batch.BatchGenesis(testAgent), 100)
+	requireValid(t, verifier.VerifyBatch(first))
+	firstHash, _ := first.Header.Hash()
+
+	third := signedData(t, private, 3, 2, 1, first.Header.LastHash, firstHash, 200)
+	requireFailure(t, verifier.VerifyBatch(third), BatchGap)
+}
+
+func TestCrossBatchChainBreak(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(nil)
+	verifier := newTestVerifier(testAgent, public, time.Now)
+	first := signedData(t, private, 1, 1, 1, chain.Genesis(testAgent), batch.BatchGenesis(testAgent), 100)
+	requireValid(t, verifier.VerifyBatch(first))
+	firstHash, _ := first.Header.Hash()
+
+	second := signedData(t, private, 2, 2, 1, chain.Genesis("wrong"), firstHash, 200)
+	requireFailure(t, verifier.VerifyBatch(second), ChainBreak)
+}
+
+func TestDuplicateSequenceAcrossBatches(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(nil)
+	verifier := newTestVerifier(testAgent, public, time.Now)
+	first := signedData(t, private, 1, 1, 2, chain.Genesis(testAgent), batch.BatchGenesis(testAgent), 100)
+	requireValid(t, verifier.VerifyBatch(first))
+	firstHash, _ := first.Header.Hash()
+
+	duplicate := signedData(t, private, 2, 2, 1, first.Header.LastHash, firstHash, 200)
+	requireFailure(t, verifier.VerifyBatch(duplicate), SeqDuplicate)
+}
+
+func TestEntryTampering(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(nil)
+	verifier := newTestVerifier(testAgent, public, time.Now)
+	sb := signedData(t, private, 1, 1, 2, chain.Genesis(testAgent), batch.BatchGenesis(testAgent), 100)
+	sb.Entries[0].Raw = []byte("tampered")
+	requireFailure(t, verifier.VerifyBatch(sb), HashMismatch)
+}
+
+func TestTamperingAfterSuccessfulVerification(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(nil)
+	verifier := newTestVerifier(testAgent, public, time.Now)
+	sb := signedData(t, private, 1, 1, 2, chain.Genesis(testAgent), batch.BatchGenesis(testAgent), 100)
+	requireValid(t, verifier.VerifyBatch(sb))
+
+	sb.Entries[1].Raw = []byte("changed in storage")
+	requireFailure(t, verifier.VerifyBatch(sb), HashMismatch)
+}
+
+func TestBadSignature(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(nil)
+	verifier := newTestVerifier(testAgent, public, time.Now)
+	sb := signedData(t, private, 1, 1, 1, chain.Genesis(testAgent), batch.BatchGenesis(testAgent), 100)
+	sb.Signature[0] ^= 0xff
+	requireFailure(t, verifier.VerifyBatch(sb), BadSignature)
+}
+
+func TestUnknownAgent(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(nil)
+	verifier := newTestVerifier("another-agent", public, time.Now)
+	sb := signedData(t, private, 1, 1, 1, chain.Genesis(testAgent), batch.BatchGenesis(testAgent), 100)
+	requireFailure(t, verifier.VerifyBatch(sb), UnknownAgent)
+}
+
+func TestKeyValidityUsesSignedBatchTime(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(nil)
+	signedTime := time.Unix(0, 1000)
+	verifier := NewVerifier(VerifierConfig{
+		Allowlist: []AllowlistEntry{{
+			AgentID: testAgent, KeyID: "k1", PubKey: public,
+			ValidFrom: signedTime.Add(-time.Second), ValidTo: signedTime.Add(time.Second),
+		}},
+		Now: func() time.Time { return signedTime.Add(24 * time.Hour) },
 	})
-
-	_, ok := v.allowlist["agent-01"]
-	if !ok {
-		t.Fatal("agent not in allowlist")
-	}
+	sb := signedData(t, private, 1, 1, 1, chain.Genesis(testAgent), batch.BatchGenesis(testAgent), signedTime.UnixNano())
+	requireValid(t, verifier.VerifyBatch(sb))
 }
 
-func TestVerifyBatchUnknownAgent(t *testing.T) {
-	_, pub, _ := crypto.GenerateKey()
-	v := NewVerifier(VerifierConfig{Allowlist: []AllowlistEntry{}})
+func TestTruncationDetection(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(nil)
+	now := time.Unix(0, 1000)
+	verifier := newTestVerifier(testAgent, public, func() time.Time { return now })
+	sb := signedData(t, private, 1, 1, 1, chain.Genesis(testAgent), batch.BatchGenesis(testAgent), 1000)
+	requireValid(t, verifier.VerifyBatch(sb))
 
-	sb := createTestSignedBatch("unknown-agent", "k1", 1, pub)
-	result := v.VerifyBatch(sb)
-
-	if result.Valid {
-		t.Fatal("expected invalid for unknown agent")
-	}
-	if len(result.Failures) != 1 || result.Failures[0].Kind != UnknownAgent {
-		t.Fatalf("expected UnknownAgent, got %v", result.Failures)
-	}
-}
-
-func TestVerifyBatchUnknownKey(t *testing.T) {
-	_, pub, _ := crypto.GenerateKey()
-	_, pub2, _ := crypto.GenerateKey()
-	v := NewVerifier(VerifierConfig{
-		Allowlist: []AllowlistEntry{
-			{AgentID: "agent-01", KeyID: "k1", PubKey: pub, ValidFrom: time.Now().Add(-time.Hour), ValidTo: time.Now().Add(time.Hour)},
-		},
-	})
-
-	sb := createTestSignedBatch("agent-01", "k2", 1, pub2) // wrong key
-	result := v.VerifyBatch(sb)
-
-	if result.Valid {
-		t.Fatal("expected invalid for unknown key")
-	}
-	if len(result.Failures) != 1 || result.Failures[0].Kind != UnknownAgent {
-		t.Fatalf("expected UnknownAgent, got %v", result.Failures)
-	}
-}
-
-func TestVerifyBatchBadSignature(t *testing.T) {
-	_, pub, _ := crypto.GenerateKey()
-	priv2, _, _ := crypto.GenerateKey()
-	v := NewVerifier(VerifierConfig{
-		Allowlist: []AllowlistEntry{
-			{AgentID: "agent-01", KeyID: "k1", PubKey: pub, ValidFrom: time.Now().Add(-time.Hour), ValidTo: time.Now().Add(time.Hour)},
-		},
-	})
-
-	// Sign with wrong private key
-	sb := createTestSignedBatch("agent-01", "k1", 1, pub)
-	canonicalBytes, _ := sb.Header.CanonicalBytes()
-	sb.Signature = ed25519.Sign(priv2, canonicalBytes)
-
-	result := v.VerifyBatch(sb)
-
-	if result.Valid {
-		t.Fatal("expected invalid for bad signature")
-	}
-	if len(result.Failures) != 1 || result.Failures[0].Kind != BadSignature {
-		t.Fatalf("expected BadSignature, got %v", result.Failures)
-	}
-}
-
-func TestVerifyBatchValidData(t *testing.T) {
-	priv, pub, _ := crypto.GenerateKey()
-
-	v := NewVerifier(VerifierConfig{
-		Allowlist: []AllowlistEntry{
-			{AgentID: "agent-01", KeyID: "k1", PubKey: pub, ValidFrom: time.Now().Add(-time.Hour), ValidTo: time.Now().Add(time.Hour)},
-		},
-	})
-
-	// Create entries
-	var entries []chain.Entry
-	genesisHash := chain.Genesis("agent-01")
-	prevHash := genesisHash
-	for i := uint64(1); i <= 3; i++ {
-		e := chain.Entry{
-			AgentID:     "agent-01",
-			Seq:         i,
-			TimestampNs: 1700000000000000000 + int64(i)*1000000,
-			Source:      "/var/log/test.log",
-			Raw:         []byte("message " + string(rune('a'+i))),
-			PrevHash:    prevHash,
-		}
-		linked, _ := chain.Link(prevHash, e)
-		entries = append(entries, linked)
-		prevHash = linked.Hash
-	}
-
-	// For first batch, FirstPrevHash should match the first entry's PrevHash (genesis)
-	sb := createTestSignedBatchWithEntries("agent-01", "k1", 1, genesisHash, entries, entries[len(entries)-1].Hash, batch.BatchGenesis("agent-01"))
-	canonicalBytes, _ := sb.Header.CanonicalBytes()
-	sb.Signature = ed25519.Sign(priv, canonicalBytes)
-
-	result := v.VerifyBatch(sb)
-
-	if !result.Valid {
-		t.Fatalf("expected valid, got failures: %v", result.Failures)
-	}
-}
-
-func TestVerifyBatchBatchGap(t *testing.T) {
-	priv, pub, _ := crypto.GenerateKey()
-
-	v := NewVerifier(VerifierConfig{
-		Allowlist: []AllowlistEntry{
-			{AgentID: "agent-01", KeyID: "k1", PubKey: pub, ValidFrom: time.Now().Add(-time.Hour), ValidTo: time.Now().Add(time.Hour)},
-		},
-		MaxBatchGap: 1,
-	})
-
-	// First batch
-	var entries []chain.Entry
-	genesisHash := chain.Genesis("agent-01")
-	prevHash := genesisHash
-	for i := uint64(1); i <= 3; i++ {
-		e := chain.Entry{
-			AgentID:     "agent-01",
-			Seq:         i,
-			TimestampNs: 1700000000000000000 + int64(i)*1000000,
-			Source:      "/var/log/test.log",
-			Raw:         []byte("msg"),
-			PrevHash:    prevHash,
-		}
-		linked, _ := chain.Link(prevHash, e)
-		entries = append(entries, linked)
-		prevHash = linked.Hash
-	}
-
-	// First batch: FirstPrevHash should match first entry's PrevHash (genesis)
-	sb1 := createTestSignedBatchWithEntries("agent-01", "k1", 1, genesisHash, entries, entries[len(entries)-1].Hash, batch.BatchGenesis("agent-01"))
-	canonicalBytes1, _ := sb1.Header.CanonicalBytes()
-	sb1.Signature = ed25519.Sign(priv, canonicalBytes1)
-
-	// Verify first batch
-	r1 := v.VerifyBatch(sb1)
-	if !r1.Valid {
-		t.Fatalf("first batch should be valid: %v", r1.Failures)
-	}
-
-	// Second batch with batch_id gap (jump from 1 to 3)
-	// The first entry of second batch (seq 4) has PrevHash = prevHash (hash of entry 3)
-	entries = nil
-	for i := uint64(4); i <= 6; i++ {
-		e := chain.Entry{
-			AgentID:     "agent-01",
-			Seq:         i,
-			TimestampNs: 1700000000000000000 + int64(i)*1000000,
-			Source:      "/var/log/test.log",
-			Raw:         []byte("msg"),
-			PrevHash:    prevHash,
-		}
-		linked, _ := chain.Link(prevHash, e)
-		entries = append(entries, linked)
-		prevHash = linked.Hash
-	}
-
-	hash1, _ := sb1.Header.Hash()
-
-	// Second batch: FirstPrevHash should match first entry's PrevHash (hash of entry 3)
-	sb2 := createTestSignedBatchWithEntries("agent-01", "k1", 3, entries[0].PrevHash, entries, entries[len(entries)-1].Hash, hash1)
-	canonicalBytes2, _ := sb2.Header.CanonicalBytes()
-	sb2.Signature = ed25519.Sign(priv, canonicalBytes2)
-
-	r2 := v.VerifyBatch(sb2)
-
-	if r2.Valid {
-		t.Fatal("expected invalid due to batch gap")
-	}
-	if len(r2.Failures) != 1 || r2.Failures[0].Kind != BatchGap {
-		t.Fatalf("expected BatchGap, got %v", r2.Failures)
-	}
-}
-
-// Helper functions
-func createTestSignedBatch(agentID, keyID string, batchID uint64, pub ed25519.PublicKey) *batch.SignedBatch {
-	_ = batch.BatchGenesis(agentID)
-	h := batch.Header{
-		Kind:          batch.KindData,
-		AgentID:       agentID,
-		KeyID:         keyID,
-		BatchID:       batchID,
-		FirstSeq:      1,
-		LastSeq:       3,
-		Count:         3,
-		FirstPrevHash: chain.Hash{},
-		LastHash:      chain.Hash{0xAA},
-		PrevBatchHash: batch.BatchGenesis(agentID),
-		CreatedNs:     1700000000000000000,
-	}
-	return &batch.SignedBatch{
-		Header:    h,
-		Signature: nil,
-		Entries:   nil,
-	}
-}
-
-func createTestSignedBatchWithEntries(agentID string, keyID string, batchID uint64, firstPrevHash chain.Hash, entries []chain.Entry, lastHash chain.Hash, prevBatchHash chain.Hash) *batch.SignedBatch {
-	h := batch.Header{
-		Kind:          batch.KindData,
-		AgentID:       agentID,
-		KeyID:         "k1",
-		BatchID:       batchID,
-		FirstSeq:      entries[0].Seq,
-		LastSeq:       entries[len(entries)-1].Seq,
-		Count:         uint64(len(entries)),
-		FirstPrevHash: firstPrevHash,
-		LastHash:      lastHash,
-		PrevBatchHash: prevBatchHash,
-		CreatedNs:     1700000000000000000,
-	}
-	return &batch.SignedBatch{
-		Header:    h,
-		Signature: nil,
-		Entries:   entries,
+	now = now.Add(31 * time.Second)
+	failure := verifier.CheckTruncation(testAgent)
+	if failure == nil || failure.Kind != Truncation {
+		t.Fatalf("expected truncation failure, got %v", failure)
 	}
 }

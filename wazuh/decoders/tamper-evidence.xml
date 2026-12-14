@@ -1,14 +1,14 @@
-<!-- Wazuh decoder for tamper-evident log alerts -->
-<!-- Place in /var/ossec/etc/decoders/tamper-evidence.xml -->
+<!-- Wazuh JSON decoder for verifier alerts. -->
+<!-- Install as /var/ossec/etc/decoders/tamper-evidence.xml. -->
 <decoder name="tamper-evidence">
   <type>json</type>
   <prematch>"tamperlog"</prematch>
-  <field name="agent.id">$.agent_id</field>
-  <field name="tamper.batch_id">$.batch_id</field>
-  <field name="tamper.reason">$.reason</field>
-  <field name="tamper.first_bad">$.first_bad_index</field>
-  <field name="tamper.message">$.message</field>
-  <field name="tamper.rule_id">$.rule_id</field>
-  <field name="tamper.level">$.level</field>
-  <field name="timestamp">$.timestamp</field>
+  <field name="agent.id">$.tamperlog.agent_id</field>
+  <field name="tamper.batch_id">$.tamperlog.batch_id</field>
+  <field name="tamper.reason">$.tamperlog.kind</field>
+  <field name="tamper.first_bad">$.tamperlog.seq</field>
+  <field name="tamper.message">$.tamperlog.detail</field>
+  <field name="tamper.rule_id">$.tamperlog.rule_id</field>
+  <field name="tamper.level">$.tamperlog.level</field>
+  <field name="tamper.detected_ns">$.tamperlog.detected_ns</field>
 </decoder>
