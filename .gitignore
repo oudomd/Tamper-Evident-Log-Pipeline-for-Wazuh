@@ -1,6 +1,7 @@
 .gitignore
 .opencode
 opencode.json
+.ua/
 
 # Go binaries
 /agent
