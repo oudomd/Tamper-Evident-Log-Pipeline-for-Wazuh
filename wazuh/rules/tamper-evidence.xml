@@ -1,10 +1,9 @@
 <!-- Wazuh rules for tamper-evident log alerts -->
 <!-- Place in /var/ossec/etc/rules/tamper-evidence.xml -->
 <group name="tamper-evidence,">
-  <!-- CRITICAL: Tamper-evident log verification failed -->
-  <rule id="100001" level="15">
+  <!-- CRITICAL: catch-all for any verifier alert -->
+  <rule id="100101" level="15">
     <decoded_as>tamper-evidence</decoded_as>
-    <field name="tamper.rule_id">100001</field>
     <description>TAMPER DETECTED: Tamper-evident log verification failed</description>
     <options>alert_by_email</options>
     <mitre>
@@ -13,76 +12,59 @@
     </mitre>
   </rule>
 
-  <!-- Alert for specific tamper types -->
-  <rule id="100002" level="15">
-    <if_sid>100001</if_sid>
-    <field name="tamper.reason">HASH_MISMATCH</field>
+  <rule id="100102" level="15">
+    <if_sid>100101</if_sid>
+    <field name="tamperlog.kind">^HASH_MISMATCH$</field>
     <description>TAMPER DETECTED: Hash mismatch in log chain</description>
-    <mitre>
-      <id>T1565.001</id>
-    </mitre>
+    <mitre><id>T1565.001</id></mitre>
   </rule>
 
-  <rule id="100003" level="15">
-    <if_sid>100001</if_sid>
-    <field name="tamper.reason">CHAIN_BREAK</field>
+  <rule id="100103" level="15">
+    <if_sid>100101</if_sid>
+    <field name="tamperlog.kind">^CHAIN_BREAK$</field>
     <description>TAMPER DETECTED: Hash chain broken (prev_hash link mismatch)</description>
-    <mitre>
-      <id>T1565.001</id>
-    </mitre>
+    <mitre><id>T1565.001</id></mitre>
   </rule>
 
-  <rule id="100004" level="15">
-    <if_sid>100001</if_sid>
-    <field name="tamper.reason">SEQ_GAP</field>
+  <rule id="100104" level="15">
+    <if_sid>100101</if_sid>
+    <field name="tamperlog.kind">^SEQ_GAP$</field>
     <description>TAMPER DETECTED: Sequence gap - missing log entries</description>
-    <mitre>
-      <id>T1070.004</id>
-    </mitre>
+    <mitre><id>T1070.004</id></mitre>
   </rule>
 
-  <rule id="100005" level="15">
-    <if_sid>100001</if_sid>
-    <field name="tamper.reason">SEQ_DUPLICATE</field>
+  <rule id="100105" level="15">
+    <if_sid>100101</if_sid>
+    <field name="tamperlog.kind">^SEQ_DUPLICATE$</field>
     <description>TAMPER DETECTED: Duplicate sequence numbers</description>
-    <mitre>
-      <id>T1565.001</id>
-    </mitre>
+    <mitre><id>T1565.001</id></mitre>
   </rule>
 
-  <rule id="100006" level="15">
-    <if_sid>100001</if_sid>
-    <field name="tamper.reason">BAD_SIGNATURE</field>
+  <rule id="100106" level="15">
+    <if_sid>100101</if_sid>
+    <field name="tamperlog.kind">^BAD_SIGNATURE$</field>
     <description>TAMPER DETECTED: Invalid Ed25519 signature</description>
-    <mitre>
-      <id>T1565.001</id>
-    </mitre>
+    <mitre><id>T1565.001</id></mitre>
   </rule>
 
-  <rule id="100007" level="15">
-    <if_sid>100001</if_sid>
-    <field name="tamper.reason">BATCH_GAP</field>
+  <rule id="100107" level="15">
+    <if_sid>100101</if_sid>
+    <field name="tamperlog.kind">^BATCH_GAP$</field>
     <description>TAMPER DETECTED: Missing batch in sequence</description>
-    <mitre>
-      <id>T1070.004</id>
-    </mitre>
+    <mitre><id>T1070.004</id></mitre>
   </rule>
 
-  <rule id="100008" level="15">
-    <if_sid>100001</if_sid>
-    <field name="tamper.reason">TRUNCATION</field>
+  <rule id="100108" level="15">
+    <if_sid>100101</if_sid>
+    <field name="tamperlog.kind">^TRUNCATION$</field>
     <description>TAMPER DETECTED: Log truncation detected (stale heartbeat)</description>
-    <mitre>
-      <id>T1070.004</id>
-    </mitre>
+    <mitre><id>T1070.004</id></mitre>
   </rule>
 
-  <rule id="100009" level="15">
-    <if_sid>100001</if_sid>
-    <field name="tamper.reason">UNKNOWN_AGENT</field>
+  <rule id="100109" level="15">
+    <if_sid>100101</if_sid>
+    <field name="tamperlog.kind">^UNKNOWN_AGENT$</field>
     <description>TAMPER DETECTED: Unknown agent or key</description>
-    <mitre>
-      <id>T1565.001</id>
-    </mitre>
+    <mitre><id>T1565.001</id></mitre>
   </rule>
 </group>
